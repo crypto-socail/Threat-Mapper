@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+import httpx
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -25,13 +26,26 @@ from auth import (
     verify_password,
     verify_tenant_access,
 )
-from connectors import fetch_abuseipdb, fetch_hibp, fetch_misp, fetch_urlhaus, fetch_virustotal
+from connectors import (
+    query_abuseipdb,
+    query_hibp,
+    query_misp,
+    query_urlhaus,
+    query_virustotal,
+)
 from database import engine, get_db
-from engine import AllowedIOCType, evaluate_sources, validate_and_normalize_ioc
+from engine import (
+    AllowedIOCType,
+    build_context_and_summary,
+    evaluate_sources,
+    inspect_file_bytes,
+    validate_and_normalize_ioc,
+)
 from jobs import start_scheduler
 
 models.Base.metadata.create_all(bind=engine)
 CACHE_TTL_MINUTES = int(os.getenv("IOC_CACHE_TTL_MINUTES", "60"))
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MB
 
 
 @asynccontextmanager
@@ -108,6 +122,65 @@ class SiemConfigCreate(BaseModel):
 
 def _escape_stix_value(val: str) -> str:
     return val.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _pack_breakdown(
+    source_results: dict,
+    context: dict,
+    abstract_summary: str,
+) -> str:
+    return json.dumps({
+        "sources": source_results,
+        "context": context,
+        "abstract_summary": abstract_summary,
+    })
+
+
+def _unpack_breakdown(raw: str | None) -> tuple[dict, dict | None, str | None]:
+    if not raw:
+        return {}, None, None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}, None, None
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("sources"), dict):
+        return (
+            parsed["sources"],
+            parsed.get("context") if isinstance(parsed.get("context"), dict) else None,
+            parsed.get("abstract_summary") if isinstance(parsed.get("abstract_summary"), str) else None,
+        )
+    if isinstance(parsed, dict):
+        return parsed, None, None
+    return {}, None, None
+
+
+async def _run_all_connectors(ioc_value: str, ioc_type: str) -> dict:
+    results = await asyncio.gather(
+        fetch_virustotal(ioc_value, ioc_type),
+        fetch_abuseipdb(ioc_value, ioc_type),
+        fetch_urlhaus(ioc_value, ioc_type),
+        fetch_misp(ioc_value, ioc_type),
+        fetch_hibp(ioc_value, ioc_type),
+        return_exceptions=True,
+    )
+    names = ["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"]
+    out: dict = {}
+    for name, item in zip(names, results):
+        if isinstance(item, Exception):
+            out[name] = {
+                "source": name,
+                "available": True,
+                "applicable": True,
+                "is_flagged": False,
+                "score": 0,
+                "error": str(item),
+                "reason": str(item),
+                "details": {},
+            }
+        else:
+            out[name] = item
+    return out
 
 
 # --- Health Check ---
@@ -224,32 +297,44 @@ async def lookup_ioc(
             else existing_record.last_seen
         )
         if now - last_seen < timedelta(minutes=CACHE_TTL_MINUTES):
-            breakdown = json.loads(existing_record.source_breakdown) if existing_record.source_breakdown else {}
+            breakdown, ctx, summary = _unpack_breakdown(existing_record.source_breakdown)
+            _, _, sources_queried, warnings = evaluate_sources(breakdown)
+            if ctx is None or summary is None:
+                ctx, summary = build_context_and_summary(
+                    ioc_value=clean_ioc,
+                    ioc_type=existing_record.ioc_type,
+                    verdict=existing_record.verdict,
+                    confidence_score=float(existing_record.confidence_score or 0.0),
+                    source_results=breakdown,
+                )
             return {
                 "ioc": clean_ioc,
                 "type": existing_record.ioc_type,
                 "verdict": existing_record.verdict,
                 "confidence_score": existing_record.confidence_score,
-                "sources_queried": [k for k, v in breakdown.items() if v.get("applicable", True)],
+                "sources_queried": sources_queried,
                 "source_breakdown": breakdown,
-                "warnings": [],
+                "context": ctx,
+                "abstract_summary": summary,
+                "warnings": warnings,
                 "cached": True,
             }
 
-    results = await asyncio.gather(
-        fetch_virustotal(clean_ioc, request.ioc_type),
-        fetch_abuseipdb(clean_ioc, request.ioc_type),
-        fetch_urlhaus(clean_ioc, request.ioc_type),
-        fetch_misp(clean_ioc, request.ioc_type),
-        fetch_hibp(clean_ioc, request.ioc_type),
-    )
-    live_source_results = dict(zip(["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"], results))
+    live_source_results = await _run_all_connectors(clean_ioc, request.ioc_type)
     score, verdict, evaluated_sources, warnings = evaluate_sources(live_source_results)
+    context, abstract_summary = build_context_and_summary(
+        ioc_value=clean_ioc,
+        ioc_type=request.ioc_type,
+        verdict=verdict,
+        confidence_score=score,
+        source_results=live_source_results,
+    )
+    packed_breakdown = _pack_breakdown(live_source_results, context, abstract_summary)
 
     if existing_record:
         existing_record.confidence_score = score
         existing_record.verdict = verdict
-        existing_record.source_breakdown = json.dumps(live_source_results)
+        existing_record.source_breakdown = packed_breakdown
         existing_record.last_seen = now
     else:
         db.add(
@@ -258,7 +343,7 @@ async def lookup_ioc(
                 ioc_type=request.ioc_type,
                 verdict=verdict,
                 confidence_score=score,
-                source_breakdown=json.dumps(live_source_results),
+                source_breakdown=packed_breakdown,
                 last_seen=now,
             )
         )
@@ -271,6 +356,109 @@ async def lookup_ioc(
         "confidence_score": score,
         "sources_queried": evaluated_sources,
         "source_breakdown": live_source_results,
+        "context": context,
+        "abstract_summary": abstract_summary,
+        "warnings": warnings,
+        "cached": False,
+    }
+
+
+# --- File Upload Malware Scan Endpoint ---
+@app.post("/api/lookup/file")
+async def lookup_file(
+    file: UploadFile = File(...),
+    submit_if_unknown: bool = Form(False),
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="File exceeds maximum allowed size of 32 MB",
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    file_inspection = inspect_file_bytes(content, file.filename)
+    sha256_hash = file_inspection["sha256"]
+
+    live_source_results = await _run_all_connectors(sha256_hash, "hash")
+
+    vt_res = live_source_results.get("virustotal") or {}
+    vt_not_found = bool((vt_res.get("details") or {}).get("not_found"))
+    vt_analysis_id: str | None = None
+    vt_api_key = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
+
+    if submit_if_unknown and vt_not_found and vt_api_key:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+                upload_resp = await client.post(
+                    "https://www.virustotal.com/api/v3/files",
+                    headers={"x-apikey": vt_api_key, "Accept": "application/json"},
+                    files={"file": (file.filename or "sample.bin", content)},
+                )
+            if upload_resp.is_success:
+                vt_analysis_id = ((upload_resp.json() or {}).get("data") or {}).get("id")
+        except Exception as exc:
+            live_source_results["virustotal"] = {
+                **vt_res,
+                "error": f"Sandbox upload failed: {exc}",
+            }
+
+    score, verdict, evaluated_sources, warnings = evaluate_sources(live_source_results)
+    context, abstract_summary = build_context_and_summary(
+        ioc_value=sha256_hash,
+        ioc_type="file",
+        verdict=verdict,
+        confidence_score=score,
+        source_results=live_source_results,
+        file_inspection=file_inspection,
+    )
+    packed_breakdown = _pack_breakdown(live_source_results, context, abstract_summary)
+
+    now = datetime.now(timezone.utc)
+    existing_record = db.query(models.IOCRecord).filter(models.IOCRecord.ioc_value == sha256_hash).first()
+    if existing_record:
+        existing_record.ioc_type = "hash"
+        existing_record.confidence_score = score
+        existing_record.verdict = verdict
+        existing_record.source_breakdown = packed_breakdown
+        existing_record.last_seen = now
+    else:
+        db.add(
+            models.IOCRecord(
+                ioc_value=sha256_hash,
+                ioc_type="hash",
+                verdict=verdict,
+                confidence_score=score,
+                source_breakdown=packed_breakdown,
+                last_seen=now,
+            )
+        )
+    db.commit()
+
+    return {
+        "ioc": sha256_hash,
+        "filename": file.filename,
+        "type": "file",
+        "verdict": verdict,
+        "confidence_score": score,
+        "sources_queried": evaluated_sources,
+        "source_breakdown": live_source_results,
+        "context": context,
+        "abstract_summary": abstract_summary,
+        "file_inspection": file_inspection,
+        "vt_analysis_id": vt_analysis_id,
         "warnings": warnings,
         "cached": False,
     }

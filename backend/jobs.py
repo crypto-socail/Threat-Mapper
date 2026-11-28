@@ -4,13 +4,19 @@ from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import models
 from auth import decrypt_secret
-from connectors import fetch_abuseipdb, fetch_hibp, fetch_misp, fetch_urlhaus, fetch_virustotal
+from connectors import (
+    query_abuseipdb,
+    query_hibp,
+    query_misp,
+    query_urlhaus,
+    query_virustotal,
+)
 from database import SessionLocal
-from engine import evaluate_sources
+from engine import build_context_and_summary, evaluate_sources
 from siem import push_to_splunk
 
 scheduler = AsyncIOScheduler()
-SEVERITY_RANK = {"not currently known as bad": 0, "suspicious": 1, "malicious": 2}
+SEVERITY_RANK = {"not currently known as bad": 0, "benign": 0, "suspicious": 1, "malicious": 2}
 
 
 async def scan_watchlist():
@@ -41,14 +47,26 @@ async def scan_watchlist():
 
     for record in records_to_scan:
         results = await asyncio.gather(
-            fetch_virustotal(record["ioc_value"], record["ioc_type"]),
-            fetch_abuseipdb(record["ioc_value"], record["ioc_type"]),
-            fetch_urlhaus(record["ioc_value"], record["ioc_type"]),
-            fetch_misp(record["ioc_value"], record["ioc_type"]),
-            fetch_hibp(record["ioc_value"], record["ioc_type"]),
+            query_virustotal(record["ioc_value"], record["ioc_type"]),
+            query_abuseipdb(record["ioc_value"], record["ioc_type"]),
+            query_urlhaus(record["ioc_value"], record["ioc_type"]),
+            query_misp(record["ioc_value"], record["ioc_type"]),
+            query_hibp(record["ioc_value"], record["ioc_type"]),
         )
         live_source_results = dict(zip(["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"], results))
         score, verdict, _, _ = evaluate_sources(live_source_results)
+        context, abstract_summary = build_context_and_summary(
+            ioc_value=record["ioc_value"],
+            ioc_type=record["ioc_type"],
+            verdict=verdict,
+            confidence_score=score,
+            source_results=live_source_results,
+        )
+        packed_breakdown = json.dumps({
+            "sources": live_source_results,
+            "context": context,
+            "abstract_summary": abstract_summary,
+        })
 
         update_db = SessionLocal()
         try:
@@ -71,7 +89,7 @@ async def scan_watchlist():
             if cached_ioc:
                 cached_ioc.verdict = verdict
                 cached_ioc.confidence_score = score
-                cached_ioc.source_breakdown = json.dumps(live_source_results)
+                cached_ioc.source_breakdown = packed_breakdown
                 cached_ioc.last_seen = datetime.now(timezone.utc)
             else:
                 update_db.add(
@@ -80,7 +98,7 @@ async def scan_watchlist():
                         ioc_type=record["ioc_type"],
                         verdict=verdict,
                         confidence_score=score,
-                        source_breakdown=json.dumps(live_source_results),
+                        source_breakdown=packed_breakdown,
                     )
                 )
 

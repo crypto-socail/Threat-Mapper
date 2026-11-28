@@ -6,6 +6,9 @@ import math
 import re
 from typing import Any
 from urllib.parse import urlparse
+from typing import Literal
+
+AllowedIOCType = Literal["ip", "domain", "url", "hash", "email"]
 
 SOURCE_WEIGHTS: dict[str, float] = {
     "virustotal": 0.30,
@@ -21,6 +24,14 @@ DOMAIN_RE = re.compile(
 HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+def validate_and_normalize_ioc(ioc_value: str, ioc_type: str) -> str:
+    val = (ioc_value or "").strip()
+    if ioc_type in ("domain", "email"):
+        val = val.lower()
+    is_valid, err_msg = validate_ioc(val, ioc_type)
+    if not is_valid:
+        raise ValueError(err_msg or f"Invalid {ioc_type} IOC")
+    return val
 
 def validate_ioc(ioc_value: str, ioc_type: str) -> tuple[bool, str | None]:
     val = (ioc_value or "").strip()
