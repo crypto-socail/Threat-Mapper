@@ -157,11 +157,11 @@ def _unpack_breakdown(raw: str | None) -> tuple[dict, dict | None, str | None]:
 
 async def _run_all_connectors(ioc_value: str, ioc_type: str) -> dict:
     results = await asyncio.gather(
-        fetch_virustotal(ioc_value, ioc_type),
-        fetch_abuseipdb(ioc_value, ioc_type),
-        fetch_urlhaus(ioc_value, ioc_type),
-        fetch_misp(ioc_value, ioc_type),
-        fetch_hibp(ioc_value, ioc_type),
+        query_virustotal(ioc_value, ioc_type),
+        query_abuseipdb(ioc_value, ioc_type),
+        query_urlhaus(ioc_value, ioc_type),
+        query_misp(ioc_value, ioc_type),
+        query_hibp(ioc_value, ioc_type),
         return_exceptions=True,
     )
     names = ["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"]
