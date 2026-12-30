@@ -366,7 +366,12 @@ async def lookup_ioc(
         .first()
     )
 
-    if existing_record and not request.force_refresh and existing_record.last_seen:
+    if (
+        existing_record
+        and not request.force_refresh
+        and existing_record.last_seen
+        and existing_record.verdict != "unknown"
+    ):
         last_seen = (
             existing_record.last_seen.replace(tzinfo=timezone.utc)
             if existing_record.last_seen.tzinfo is None
@@ -407,24 +412,26 @@ async def lookup_ioc(
     )
     packed_breakdown = _pack_breakdown(live_source_results, context, abstract_summary)
 
-    if existing_record:
-        existing_record.confidence_score = score
-        existing_record.verdict = verdict
-        existing_record.source_breakdown = packed_breakdown
-        existing_record.last_seen = now
-    else:
-        db.add(
-            models.IOCRecord(
-                org_id=current_user.org_id,
-                ioc_value=clean_ioc,
-                ioc_type=request.ioc_type,
-                verdict=verdict,
-                confidence_score=score,
-                source_breakdown=packed_breakdown,
-                last_seen=now,
+    # Do not cache "unknown" results or overwrite a valid cached verdict during transient feed outages
+    if verdict != "unknown":
+        if existing_record:
+            existing_record.confidence_score = score
+            existing_record.verdict = verdict
+            existing_record.source_breakdown = packed_breakdown
+            existing_record.last_seen = now
+        else:
+            db.add(
+                models.IOCRecord(
+                    org_id=current_user.org_id,
+                    ioc_value=clean_ioc,
+                    ioc_type=request.ioc_type,
+                    verdict=verdict,
+                    confidence_score=score,
+                    source_breakdown=packed_breakdown,
+                    last_seen=now,
+                )
             )
-        )
-    db.commit()
+        db.commit()
 
     return {
         "ioc": clean_ioc,
@@ -512,25 +519,26 @@ async def lookup_file(
         )
         .first()
     )
-    if existing_record:
-        existing_record.ioc_type = "hash"
-        existing_record.confidence_score = score
-        existing_record.verdict = verdict
-        existing_record.source_breakdown = packed_breakdown
-        existing_record.last_seen = now
-    else:
-        db.add(
-            models.IOCRecord(
-                org_id=current_user.org_id,
-                ioc_value=sha256_hash,
-                ioc_type="hash",
-                verdict=verdict,
-                confidence_score=score,
-                source_breakdown=packed_breakdown,
-                last_seen=now,
+    if verdict != "unknown":
+        if existing_record:
+            existing_record.ioc_type = "hash"
+            existing_record.confidence_score = score
+            existing_record.verdict = verdict
+            existing_record.source_breakdown = packed_breakdown
+            existing_record.last_seen = now
+        else:
+            db.add(
+                models.IOCRecord(
+                    org_id=current_user.org_id,
+                    ioc_value=sha256_hash,
+                    ioc_type="hash",
+                    verdict=verdict,
+                    confidence_score=score,
+                    source_breakdown=packed_breakdown,
+                    last_seen=now,
+                )
             )
-        )
-    db.commit()
+        db.commit()
 
     return {
         "ioc": sha256_hash,

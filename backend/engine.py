@@ -72,11 +72,16 @@ def validate_ioc(ioc_value: str, ioc_type: str) -> tuple[bool, str | None]:
 def evaluate_sources(source_results: dict[str, dict[str, Any]]) -> tuple[float, str, list[str], list[str]]:
     applicable_weight_sum = 0.0
     weighted_risk_sum = 0.0
+    max_flagged_score = 0.0
+    any_flagged = False
     evaluated_sources: list[str] = []
     warnings: list[str] = []
 
     for source_name, weight in SOURCE_WEIGHTS.items():
-        res = source_results.get(source_name) or {}
+        res = source_results.get(source_name)
+        if not isinstance(res, dict) or not res:
+            continue
+
         err = res.get("error")
         if err:
             warnings.append(f"{source_name}: {err}")
@@ -88,29 +93,36 @@ def evaluate_sources(source_results: dict[str, dict[str, Any]]) -> tuple[float, 
         evaluated_sources.append(source_name)
         applicable_weight_sum += weight
 
-        is_flagged = bool(res.get("is_flagged"))
+        is_flagged = bool(res.get("is_flagged") or res.get("flagged"))
         raw_score = res.get("score")
         if is_flagged:
+            any_flagged = True
             source_risk = float(raw_score) if isinstance(raw_score, (int, float)) and raw_score > 0 else 80.0
             source_risk = max(0.0, min(100.0, source_risk))
+            if source_risk > max_flagged_score:
+                max_flagged_score = source_risk
         else:
             source_risk = 0.0
 
         weighted_risk_sum += weight * source_risk
 
-    if applicable_weight_sum <= 0.0:
-        confidence_score = 0.0
+    # A6: Never return "benign" when zero applicable feeds succeeded
+    if applicable_weight_sum <= 0.0 or not evaluated_sources:
+        return 0.0, "unknown", evaluated_sources, warnings
+
+    weighted_avg = weighted_risk_sum / applicable_weight_sum
+
+    # A5: Strong-signal floor prevents clean/no-listing feeds from hiding a strong warning
+    if any_flagged:
+        final_score = max(weighted_avg, round(max_flagged_score * 0.85, 2))
     else:
-        confidence_score = round(min(100.0, weighted_risk_sum / applicable_weight_sum), 1)
+        final_score = weighted_avg
 
-    any_flagged = any(
-        bool((source_results.get(src) or {}).get("is_flagged"))
-        for src in evaluated_sources
-    )
+    confidence_score = round(max(0.0, min(100.0, final_score)), 2)
 
-    if any_flagged and confidence_score >= 65.0:
+    if confidence_score >= 65.0:
         verdict = "malicious"
-    elif any_flagged or confidence_score >= 30.0:
+    elif confidence_score >= 25.0:
         verdict = "suspicious"
     else:
         verdict = "benign"

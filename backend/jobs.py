@@ -16,7 +16,7 @@ from engine import build_context_and_summary, evaluate_sources
 from siem import push_to_splunk
 
 scheduler = AsyncIOScheduler()
-SEVERITY_RANK = {"not currently known as bad": 0, "benign": 0, "suspicious": 1, "malicious": 2}
+SEVERITY_RANK = {"unknown": -1, "not currently known as bad": 0, "benign": 0, "suspicious": 1, "malicious": 2}
 
 
 async def scan_watchlist():
@@ -78,10 +78,17 @@ async def scan_watchlist():
             if not db_record:
                 continue
 
-            # Track escalation strictly per-organization using WatchlistRecord.last_verdict
-            prev_verdict = db_record.last_verdict
+            # Always record that a scan was attempted
             scan_time = datetime.now(timezone.utc)
             db_record.last_checked = scan_time
+
+            # A6 guard: Do not overwrite known verdicts or fire alerts on transient feed outages ("unknown")
+            if verdict == "unknown":
+                update_db.commit()
+                continue
+
+            # Track escalation strictly per-organization using WatchlistRecord.last_verdict
+            prev_verdict = db_record.last_verdict
             db_record.last_verdict = verdict
             db_record.last_score = score
 
