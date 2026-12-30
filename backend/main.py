@@ -4,15 +4,16 @@ import hmac
 import io
 import json
 import os
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy.orm import Session
@@ -23,8 +24,10 @@ from auth import (
     create_access_token,
     encrypt_secret,
     get_current_user,
+    hash_invite_token,
     hash_password,
     validate_outbound_siem_url,
+    verify_org_admin,
     verify_password,
     verify_tenant_access,
 )
@@ -85,6 +88,12 @@ class UserRegister(BaseModel):
     password: str = Field(min_length=8, max_length=72)
     org_id: int
     email: Optional[str] = None
+    invite_token: Optional[str] = None
+
+
+class InviteCreate(BaseModel):
+    role: Literal["analyst", "admin"] = "analyst"
+    expires_in_hours: int = 72
 
 
 class UserLogin(BaseModel):
@@ -193,7 +202,7 @@ async def health_check():
 
 
 # --- Authentication Endpoints ---
-@app.post("/api/auth/register", response_model=TokenResponse)
+@app.post("/api/auth/register")
 async def register_user(req: UserRegister, db: Session = Depends(get_db)):
     org = db.query(models.Organization).filter(models.Organization.id == req.org_id).first()
     if not org:
@@ -205,30 +214,81 @@ async def register_user(req: UserRegister, db: Session = Depends(get_db)):
     if req.email and db.query(models.User).filter(models.User.email == req.email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    # Always assign 'analyst' role on public registration to prevent privilege escalation
+    raw_invite = (req.invite_token or "").strip()
+
+    # Path A: Invite token provided -> validate single-use invite, assign invite.role, activate immediately
+    if raw_invite:
+        invite_hash = hash_invite_token(raw_invite)
+        invite = (
+            db.query(models.OrganizationInvite)
+            .filter(
+                models.OrganizationInvite.org_id == req.org_id,
+                models.OrganizationInvite.token_hash == invite_hash,
+            )
+            .first()
+        )
+        if not invite:
+            raise HTTPException(status_code=400, detail="Invalid invite token for this organization")
+        if invite.used_at is not None:
+            raise HTTPException(status_code=400, detail="Invite token has already been used")
+
+        now = datetime.now(timezone.utc)
+        expires_at = (
+            invite.expires_at.replace(tzinfo=timezone.utc)
+            if invite.expires_at.tzinfo is None
+            else invite.expires_at
+        )
+        if now >= expires_at:
+            raise HTTPException(status_code=400, detail="Invite token has expired")
+
+        invite.used_at = now
+        new_user = models.User(
+            username=req.username,
+            email=req.email,
+            hashed_password=hash_password(req.password),
+            org_id=req.org_id,
+            role=invite.role,
+            is_active=True,
+        )
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+
+        token = create_access_token(data={
+            "sub": new_user.username,
+            "org_id": new_user.org_id,
+            "role": new_user.role,
+        })
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "username": new_user.username,
+            "org_id": new_user.org_id,
+            "role": new_user.role,
+        }
+
+    # Path B: No invite provided -> create inactive analyst awaiting org admin approval (no JWT issued)
     new_user = models.User(
         username=req.username,
         email=req.email,
         hashed_password=hash_password(req.password),
         org_id=req.org_id,
         role="analyst",
+        is_active=False,
     )
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
 
-    token = create_access_token(data={
-        "sub": new_user.username,
-        "org_id": new_user.org_id,
-        "role": new_user.role,
-    })
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "username": new_user.username,
-        "org_id": new_user.org_id,
-        "role": new_user.role,
-    }
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "status": "pending_approval",
+            "message": "Account created and awaiting organization admin approval.",
+            "user_id": new_user.id,
+            "org_id": new_user.org_id,
+        },
+    )
 
 
 @app.post("/api/auth/login", response_model=TokenResponse)
@@ -237,7 +297,10 @@ async def login_json(credentials: UserLogin, db: Session = Depends(get_db)):
     if not user or not verify_password(credentials.password, user.hashed_password):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
     if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is pending admin approval or inactive.",
+        )
 
     token = create_access_token(data={"sub": user.username, "org_id": user.org_id, "role": user.role})
     return {
@@ -255,7 +318,10 @@ async def login_oauth2(form_data: OAuth2PasswordRequestForm = Depends(), db: Ses
     if not user or not verify_password(form_data.password, user.hashed_password):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password")
     if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is pending admin approval or inactive.",
+        )
 
     token = create_access_token(data={"sub": user.username, "org_id": user.org_id, "role": user.role})
     return {"access_token": token, "token_type": "bearer"}
@@ -579,9 +645,124 @@ async def create_organization(
 
     new_org = models.Organization(name=org.name)
     db.add(new_org)
+    db.flush()
+
+    raw_admin_invite = secrets.token_urlsafe(32)
+    initial_invite = models.OrganizationInvite(
+        org_id=new_org.id,
+        token_hash=hash_invite_token(raw_admin_invite),
+        role="admin",
+        created_by=None,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=7),
+    )
+    db.add(initial_invite)
     db.commit()
     db.refresh(new_org)
-    return {"message": "Organization created", "org_id": new_org.id, "name": new_org.name}
+    return {
+        "message": "Organization created",
+        "org_id": new_org.id,
+        "name": new_org.name,
+        "initial_admin_invite_token": raw_admin_invite,
+    }
+
+
+@app.post("/api/organizations/{org_id}/invites")
+async def create_organization_invite(
+    org_id: int,
+    req: Optional[InviteCreate] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    verify_org_admin(current_user, org_id)
+
+    org = db.query(models.Organization).filter(models.Organization.id == org_id).first()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    payload = req or InviteCreate()
+    hours = max(1, min(168, payload.expires_in_hours))
+    raw_token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=hours)
+
+    invite = models.OrganizationInvite(
+        org_id=org_id,
+        token_hash=hash_invite_token(raw_token),
+        role=payload.role,
+        created_by=current_user.id,
+        expires_at=expires_at,
+    )
+    db.add(invite)
+    db.commit()
+
+    return {
+        "invite_token": raw_token,
+        "role": payload.role,
+        "org_id": org_id,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@app.get("/api/organizations/{org_id}/users/pending")
+async def list_pending_users(
+    org_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    verify_org_admin(current_user, org_id)
+
+    pending = (
+        db.query(models.User)
+        .filter(
+            models.User.org_id == org_id,
+            models.User.is_active == False,  # noqa: E712
+        )
+        .order_by(models.User.created_at.asc())
+        .all()
+    )
+    return {
+        "org_id": org_id,
+        "pending_users": [
+            {
+                "id": u.id,
+                "username": u.username,
+                "email": u.email,
+                "role": u.role,
+                "is_active": u.is_active,
+                "created_at": u.created_at,
+            }
+            for u in pending
+        ],
+    }
+
+
+@app.patch("/api/users/{user_id}/approve")
+async def approve_pending_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Organization admin privileges required for this action.",
+        )
+
+    target_user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    verify_org_admin(current_user, target_user.org_id)
+
+    target_user.is_active = True
+    db.commit()
+    db.refresh(target_user)
+    return {
+        "status": "approved",
+        "user_id": target_user.id,
+        "username": target_user.username,
+        "org_id": target_user.org_id,
+        "is_active": target_user.is_active,
+    }
 
 
 @app.post("/api/organizations/{org_id}/siem/config")

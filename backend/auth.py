@@ -147,7 +147,7 @@ def get_current_user(
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="User account is inactive",
+            detail="Account is pending admin approval or inactive.",
         )
     return user
 
@@ -159,6 +159,20 @@ def verify_tenant_access(current_user: models.User, org_id: int):
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access forbidden: User belongs to org {current_user.org_id}, not org {org_id}",
         )
+
+
+def verify_org_admin(current_user: models.User, org_id: int) -> None:
+    """Requires the caller to be an admin belonging to the target organization."""
+    if current_user.role != "admin" or current_user.org_id != org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Organization admin privileges required for this action.",
+        )
+
+
+def hash_invite_token(raw_token: str) -> str:
+    """Returns the SHA-256 hex digest of a raw invite token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def _get_fernet() -> Fernet:
