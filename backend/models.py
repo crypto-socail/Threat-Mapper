@@ -18,6 +18,7 @@ class Organization(Base):
     siem_configs = relationship("SiemConfigRecord", back_populates="organization", cascade="all, delete-orphan")
     users = relationship("User", back_populates="organization", cascade="all, delete-orphan")
     invites = relationship("OrganizationInvite", back_populates="organization", cascade="all, delete-orphan")
+    ioc_records = relationship("IOCRecord", back_populates="organization", cascade="all, delete-orphan")
 
 
 class User(Base):
@@ -73,12 +74,19 @@ class IOCRecord(Base):
     __tablename__ = "ioc_records"
 
     id = Column(Integer, primary_key=True, index=True)
-    ioc_value = Column(String(255), unique=True, index=True, nullable=False)
+    org_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    ioc_value = Column(String(255), index=True, nullable=False)
     ioc_type = Column(String(50), nullable=False)
     verdict = Column(String(50), nullable=False)
     confidence_score = Column(Float, nullable=False)
     source_breakdown = Column(Text, nullable=True)
     last_seen = Column(DateTime(timezone=True), default=utc_now)
+
+    organization = relationship("Organization", back_populates="ioc_records")
+
+    __table_args__ = (
+        UniqueConstraint("org_id", "ioc_value", name="uq_ioc_records_org_value"),
+    )
 
 
 class WatchlistRecord(Base):
@@ -90,6 +98,8 @@ class WatchlistRecord(Base):
     ioc_type = Column(String, nullable=False)
     added_at = Column(DateTime(timezone=True), default=utc_now)
     last_checked = Column(DateTime(timezone=True), nullable=True)
+    last_verdict = Column(String, nullable=True)
+    last_score = Column(Float, nullable=True)
     alert_on_change = Column(Boolean, default=True)
 
 

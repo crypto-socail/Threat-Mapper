@@ -357,7 +357,14 @@ async def lookup_ioc(
         raise HTTPException(status_code=400, detail=str(e))
 
     now = datetime.now(timezone.utc)
-    existing_record = db.query(models.IOCRecord).filter(models.IOCRecord.ioc_value == clean_ioc).first()
+    existing_record = (
+        db.query(models.IOCRecord)
+        .filter(
+            models.IOCRecord.org_id == current_user.org_id,
+            models.IOCRecord.ioc_value == clean_ioc,
+        )
+        .first()
+    )
 
     if existing_record and not request.force_refresh and existing_record.last_seen:
         last_seen = (
@@ -408,6 +415,7 @@ async def lookup_ioc(
     else:
         db.add(
             models.IOCRecord(
+                org_id=current_user.org_id,
                 ioc_value=clean_ioc,
                 ioc_type=request.ioc_type,
                 verdict=verdict,
@@ -496,7 +504,14 @@ async def lookup_file(
     packed_breakdown = _pack_breakdown(live_source_results, context, abstract_summary)
 
     now = datetime.now(timezone.utc)
-    existing_record = db.query(models.IOCRecord).filter(models.IOCRecord.ioc_value == sha256_hash).first()
+    existing_record = (
+        db.query(models.IOCRecord)
+        .filter(
+            models.IOCRecord.org_id == current_user.org_id,
+            models.IOCRecord.ioc_value == sha256_hash,
+        )
+        .first()
+    )
     if existing_record:
         existing_record.ioc_type = "hash"
         existing_record.confidence_score = score
@@ -506,6 +521,7 @@ async def lookup_file(
     else:
         db.add(
             models.IOCRecord(
+                org_id=current_user.org_id,
                 ioc_value=sha256_hash,
                 ioc_type="hash",
                 verdict=verdict,
@@ -562,10 +578,21 @@ async def add_to_watchlist(
     if existing:
         return {"status": "info", "watchlist_id": existing.id, "message": "IOC is already on the watchlist"}
 
+    cached_ioc = (
+        db.query(models.IOCRecord)
+        .filter(
+            models.IOCRecord.org_id == request.org_id,
+            models.IOCRecord.ioc_value == clean_ioc,
+        )
+        .first()
+    )
+
     new_watch = models.WatchlistRecord(
         org_id=request.org_id,
         ioc_value=clean_ioc,
         ioc_type=request.ioc_type,
+        last_verdict=cached_ioc.verdict if cached_ioc else None,
+        last_score=cached_ioc.confidence_score if cached_ioc else None,
     )
     db.add(new_watch)
     db.commit()
@@ -595,6 +622,8 @@ async def get_watchlist(
                 "ioc_type": w.ioc_type,
                 "added_at": w.added_at,
                 "last_checked": w.last_checked,
+                "last_verdict": w.last_verdict,
+                "last_score": w.last_score,
             }
             for w in watchlist
         ],
@@ -899,12 +928,20 @@ async def export_watchlist_csv(
         .filter(models.WatchlistRecord.org_id == current_user.org_id)
         .all()
     )
-    ioc_map = {
-        r.ioc_value: r
-        for r in db.query(models.IOCRecord)
-        .filter(models.IOCRecord.ioc_value.in_([w.ioc_value for w in watched]))
-        .all()
-    }
+    watched_values = [w.ioc_value for w in watched]
+    ioc_map = (
+        {
+            r.ioc_value: r
+            for r in db.query(models.IOCRecord)
+            .filter(
+                models.IOCRecord.org_id == current_user.org_id,
+                models.IOCRecord.ioc_value.in_(watched_values),
+            )
+            .all()
+        }
+        if watched_values
+        else {}
+    )
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -946,6 +983,7 @@ async def get_live_feed(
     active_threats = (
         db.query(models.IOCRecord)
         .filter(
+            models.IOCRecord.org_id == current_user.org_id,
             models.IOCRecord.ioc_value.in_(watched_values),
             models.IOCRecord.verdict.in_(["malicious", "suspicious"]),
         )

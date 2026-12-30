@@ -75,42 +75,53 @@ async def scan_watchlist():
                 .filter(models.WatchlistRecord.id == record["id"])
                 .first()
             )
-            if db_record:
-                db_record.last_checked = datetime.now(timezone.utc)
+            if not db_record:
+                continue
 
-            # Sync global IOC cache so /api/feed reflects live watchlist verdicts
+            # Track escalation strictly per-organization using WatchlistRecord.last_verdict
+            prev_verdict = db_record.last_verdict
+            scan_time = datetime.now(timezone.utc)
+            db_record.last_checked = scan_time
+            db_record.last_verdict = verdict
+            db_record.last_score = score
+
+            # Sync tenant-scoped IOC cache so /api/feed reflects live watchlist verdicts for this org only
             cached_ioc = (
                 update_db.query(models.IOCRecord)
-                .filter(models.IOCRecord.ioc_value == record["ioc_value"])
+                .filter(
+                    models.IOCRecord.org_id == db_record.org_id,
+                    models.IOCRecord.ioc_value == db_record.ioc_value,
+                )
                 .first()
             )
-            prev_verdict = cached_ioc.verdict if cached_ioc else "not currently known as bad"
 
             if cached_ioc:
                 cached_ioc.verdict = verdict
                 cached_ioc.confidence_score = score
                 cached_ioc.source_breakdown = packed_breakdown
-                cached_ioc.last_seen = datetime.now(timezone.utc)
+                cached_ioc.last_seen = scan_time
             else:
                 update_db.add(
                     models.IOCRecord(
-                        ioc_value=record["ioc_value"],
-                        ioc_type=record["ioc_type"],
+                        org_id=db_record.org_id,
+                        ioc_value=db_record.ioc_value,
+                        ioc_type=db_record.ioc_type,
                         verdict=verdict,
                         confidence_score=score,
                         source_breakdown=packed_breakdown,
+                        last_seen=scan_time,
                     )
                 )
 
-            # Persist DB alert and fire SIEM push only on verdict escalation
+            # Persist DB alert and fire SIEM push only on per-org verdict escalation
             escalated = SEVERITY_RANK.get(verdict, 0) > SEVERITY_RANK.get(prev_verdict, 0)
-            if record["alert_on_change"] and escalated and verdict in ("suspicious", "malicious"):
-                alert_msg = f"Watchlist IOC {record['ioc_value']} escalated to {verdict.upper()} (score: {score})"
+            if db_record.alert_on_change and escalated and verdict in ("suspicious", "malicious"):
+                alert_msg = f"Watchlist IOC {db_record.ioc_value} escalated to {verdict.upper()} (score: {score})"
                 update_db.add(
                     models.AlertRecord(
-                        org_id=record["org_id"],
-                        ioc_value=record["ioc_value"],
-                        ioc_type=record["ioc_type"],
+                        org_id=db_record.org_id,
+                        ioc_value=db_record.ioc_value,
+                        ioc_type=db_record.ioc_type,
                         threat_score=score,
                         message=alert_msg,
                     )
@@ -119,7 +130,7 @@ async def scan_watchlist():
                 siem_config = (
                     update_db.query(models.SiemConfigRecord)
                     .filter(
-                        models.SiemConfigRecord.org_id == record["org_id"],
+                        models.SiemConfigRecord.org_id == db_record.org_id,
                         models.SiemConfigRecord.siem_type == "splunk",
                     )
                     .first()
@@ -129,8 +140,8 @@ async def scan_watchlist():
                         endpoint_url=siem_config.endpoint_url,
                         auth_token=decrypt_secret(siem_config.auth_token),
                         ioc_data={
-                            "ioc_value": record["ioc_value"],
-                            "ioc_type": record["ioc_type"],
+                            "ioc_value": db_record.ioc_value,
+                            "ioc_type": db_record.ioc_type,
                             "verdict": verdict,
                             "confidence_score": score,
                         },
