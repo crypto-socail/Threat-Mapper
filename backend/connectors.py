@@ -46,6 +46,7 @@ def detect_ioc_type(value: str) -> str:
 def _unavailable(source: str, reason: str = "Not configured") -> dict[str, Any]:
     return {
         "source": source,
+        "status": "unavailable",
         "available": False,
         "applicable": False,
         "is_flagged": False,
@@ -59,6 +60,7 @@ def _unavailable(source: str, reason: str = "Not configured") -> dict[str, Any]:
 def _not_applicable(source: str, reason: str) -> dict[str, Any]:
     return {
         "source": source,
+        "status": "not_applicable",
         "available": True,
         "applicable": False,
         "is_flagged": False,
@@ -72,6 +74,7 @@ def _not_applicable(source: str, reason: str) -> dict[str, Any]:
 def _errored(source: str, err: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "source": source,
+        "status": "error",
         "available": True,
         "applicable": True,
         "is_flagged": False,
@@ -257,24 +260,29 @@ async def query_abuseipdb(ioc_value: str, ioc_type: str) -> dict[str, Any]:
 
 
 async def query_urlhaus(ioc_value: str, ioc_type: str) -> dict[str, Any]:
-    if ioc_type not in ("url", "domain", "ip", "hash"):
+    if ioc_type not in ("url", "domain", "ip", "hash", "file"):
         return _not_applicable("urlhaus", f"Not applicable for {ioc_type}")
+
+    val = ioc_value.strip()
+    if ioc_type in ("hash", "file"):
+        if len(val) == 64:
+            endpoint = "https://urlhaus-api.abuse.ch/v1/payload/"
+            form_data = {"sha256_hash": val}
+        elif len(val) == 32:
+            endpoint = "https://urlhaus-api.abuse.ch/v1/payload/"
+            form_data = {"md5_hash": val}
+        else:
+            return _not_applicable("urlhaus", "URLhaus payload lookup supports MD5 and SHA-256 only")
+    elif ioc_type == "url":
+        endpoint = "https://urlhaus-api.abuse.ch/v1/url/"
+        form_data = {"url": val}
+    else:
+        endpoint = "https://urlhaus-api.abuse.ch/v1/host/"
+        form_data = {"host": val}
 
     auth_key = os.getenv("URLHAUS_API_KEY", URLHAUS_API_KEY).strip()
     if not auth_key:
         return _unavailable("urlhaus", "URLHAUS_API_KEY not set")
-
-    val = ioc_value.strip()
-    if ioc_type == "url":
-        endpoint = "https://urlhaus-api.abuse.ch/v1/url/"
-        form_data = {"url": val}
-    elif ioc_type == "hash":
-        endpoint = "https://urlhaus-api.abuse.ch/v1/payload/"
-        hash_key = "sha256_hash" if len(val) == 64 else "md5_hash"
-        form_data = {hash_key: val}
-    else:
-        endpoint = "https://urlhaus-api.abuse.ch/v1/host/"
-        form_data = {"host": val}
 
     headers = {"Auth-Key": auth_key}
     try:
@@ -341,27 +349,32 @@ async def query_misp(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     if not misp_url or not misp_key:
         return _unavailable("misp", "MISP_URL or MISP_AUTH_KEY not configured")
 
-    type_map = {
-        "ip": "ip-dst",
-        "domain": "domain",
-        "url": "url",
-        "hash": "sha256",
-        "file": "sha256",
-        "email": "email-src",
-    }
-    misp_type = type_map.get(ioc_type)
-    if not misp_type:
-        return _not_applicable("misp", f"No MISP attribute mapping for {ioc_type}")
+    val = ioc_value.strip()
+    if ioc_type in ("hash", "file"):
+        hash_type_map = {32: "md5", 40: "sha1", 64: "sha256"}
+        misp_type = hash_type_map.get(len(val))
+        if not misp_type:
+            return _not_applicable("misp", f"Unsupported hash length ({len(val)}) for MISP lookup")
+    else:
+        type_map = {
+            "ip": "ip-dst",
+            "domain": "domain",
+            "url": "url",
+            "email": "email-src",
+        }
+        misp_type = type_map.get(ioc_type)
+        if not misp_type:
+            return _not_applicable("misp", f"No MISP attribute mapping for {ioc_type}")
 
     headers = {
         "Authorization": misp_key,
         "Accept": "application/json",
         "Content-Type": "application/json",
     }
-    payload = {"returnFormat": "json", "value": ioc_value.strip(), "type": misp_type}
+    payload = {"returnFormat": "json", "value": val, "type": misp_type}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, verify=verify_ssl) as client:
-            resp = await client.post(f"{misp_url}/attributes/rest/search", headers=headers, json=payload)
+            resp = await client.post(f"{misp_url}/attributes/restSearch", headers=headers, json=payload)
         resp.raise_for_status()
         attributes = ((resp.json() or {}).get("response") or {}).get("Attribute") or []
         is_flagged = len(attributes) > 0

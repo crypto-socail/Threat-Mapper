@@ -2,6 +2,7 @@ import asyncio
 import csv
 import hmac
 import io
+import ipaddress
 import json
 import os
 import secrets
@@ -890,18 +891,24 @@ async def export_stix21(
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     ioc_type_clean = record.ioc_type.lower()
-    escaped_val = _escape_stix_value(record.ioc_value)
+    val_clean = record.ioc_value.strip()
+    escaped_val = _escape_stix_value(val_clean)
 
     if ioc_type_clean == "ip":
-        pattern = f"[ipv4-addr:value = '{escaped_val}']"
+        try:
+            ip_obj = ipaddress.ip_address(val_clean)
+            observable_type = "ipv6-addr" if ip_obj.version == 6 else "ipv4-addr"
+        except ValueError:
+            observable_type = "ipv4-addr"
+        pattern = f"[{observable_type}:value = '{escaped_val}']"
     elif ioc_type_clean == "domain":
         pattern = f"[domain-name:value = '{escaped_val}']"
     elif ioc_type_clean == "url":
         pattern = f"[url:value = '{escaped_val}']"
     elif ioc_type_clean == "email":
         pattern = f"[email-addr:value = '{escaped_val}']"
-    elif ioc_type_clean == "hash":
-        hash_algo = {32: "MD5", 40: "'SHA-1'", 64: "SHA-256"}.get(len(record.ioc_value), "SHA-256")
+    elif ioc_type_clean in ("hash", "file"):
+        hash_algo = {32: "MD5", 40: "'SHA-1'", 64: "'SHA-256'"}.get(len(val_clean), "'SHA-256'")
         pattern = f"[file:hashes.{hash_algo} = '{escaped_val}']"
     else:
         pattern = f"[x-threatmapper-ioc:value = '{escaped_val}']"

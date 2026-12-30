@@ -45,31 +45,51 @@ async def scan_watchlist():
     if not records_to_scan:
         return
 
-    for record in records_to_scan:
-        results = await asyncio.gather(
-            query_virustotal(record["ioc_value"], record["ioc_type"]),
-            query_abuseipdb(record["ioc_value"], record["ioc_type"]),
-            query_urlhaus(record["ioc_value"], record["ioc_type"]),
-            query_misp(record["ioc_value"], record["ioc_type"]),
-            query_hibp(record["ioc_value"], record["ioc_type"]),
-        )
-        live_source_results = dict(zip(["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"], results))
-        score, verdict, _, _ = evaluate_sources(live_source_results)
-        context, abstract_summary = build_context_and_summary(
-            ioc_value=record["ioc_value"],
-            ioc_type=record["ioc_type"],
-            verdict=verdict,
-            confidence_score=score,
-            source_results=live_source_results,
-        )
-        packed_breakdown = json.dumps({
-            "sources": live_source_results,
-            "context": context,
-            "abstract_summary": abstract_summary,
-        })
+    source_names = ["virustotal", "abuseipdb", "urlhaus", "misp", "hibp"]
 
-        update_db = SessionLocal()
+    for record in records_to_scan:
+        update_db = None
         try:
+            results = await asyncio.gather(
+                query_virustotal(record["ioc_value"], record["ioc_type"]),
+                query_abuseipdb(record["ioc_value"], record["ioc_type"]),
+                query_urlhaus(record["ioc_value"], record["ioc_type"]),
+                query_misp(record["ioc_value"], record["ioc_type"]),
+                query_hibp(record["ioc_value"], record["ioc_type"]),
+                return_exceptions=True,
+            )
+            live_source_results = {}
+            for name, item in zip(source_names, results):
+                if isinstance(item, BaseException):
+                    live_source_results[name] = {
+                        "source": name,
+                        "status": "error",
+                        "available": True,
+                        "applicable": True,
+                        "is_flagged": False,
+                        "score": 0,
+                        "error": str(item),
+                        "reason": str(item),
+                        "details": {},
+                    }
+                else:
+                    live_source_results[name] = item
+
+            score, verdict, _, _ = evaluate_sources(live_source_results)
+            context, abstract_summary = build_context_and_summary(
+                ioc_value=record["ioc_value"],
+                ioc_type=record["ioc_type"],
+                verdict=verdict,
+                confidence_score=score,
+                source_results=live_source_results,
+            )
+            packed_breakdown = json.dumps({
+                "sources": live_source_results,
+                "context": context,
+                "abstract_summary": abstract_summary,
+            })
+
+            update_db = SessionLocal()
             db_record = (
                 update_db.query(models.WatchlistRecord)
                 .filter(models.WatchlistRecord.id == record["id"])
@@ -156,10 +176,16 @@ async def scan_watchlist():
 
             update_db.commit()
         except Exception as e:
-            update_db.rollback()
-            print(f"        -> [ERROR] DB/Alert Error: {e}", flush=True)
+            if update_db is not None:
+                update_db.rollback()
+            print(
+                f"        -> [ERROR] Scan failed for watchlist_id={record.get('id')} "
+                f"({record.get('ioc_value')}): {e}",
+                flush=True,
+            )
         finally:
-            update_db.close()
+            if update_db is not None:
+                update_db.close()
 
 
 def run_retention_cleanup():
