@@ -2,6 +2,11 @@ import os
 import sys
 from uuid import uuid4
 
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ.setdefault("JWT_SECRET_KEY", "t9K4mR8wQ2vX6zB1nL5cF3jH7pY0dG8sA2eU9iO4kM")
+os.environ.setdefault("SIEM_ENCRYPTION_KEY", "z7Q4wN8bV2xC5mK1pD6fS9gT3hJ0rL4yU8vE2aM6qP")
+os.environ.setdefault("ORG_CREATION_SECRET", "OrgAdminSecret_9xP4mQ7vR2kL8nW5")
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "backend"))
 
 from fastapi.testclient import TestClient
@@ -41,12 +46,39 @@ def test_security_and_scoring_upgrades():
         client = TestClient(app)
         suffix = uuid4().hex[:6]
 
-        # 1. Create test organization
-        org_resp = client.post("/api/organizations", json={"name": f"SecoraTest-{suffix}"})
-        assert org_resp.status_code == 200
+        # 1. Create test organization (requires valid X-Admin-Key)
+        admin_key_headers = {"X-Admin-Key": os.environ["ORG_CREATION_SECRET"]}
+        org_resp = client.post(
+            "/api/organizations",
+            json={"name": f"SecoraTest-{suffix}"},
+            headers=admin_key_headers,
+        )
+        assert org_resp.status_code == 200, org_resp.text
         org_id = org_resp.json()["org_id"]
+        initial_invite = org_resp.json()["initial_admin_invite_token"]
 
-        # 2. Privilege escalation block (role='superadmin' must be forced to 'analyst')
+        # Bootstrap org admin via initial invite, then issue an 'analyst' invite
+        admin_reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": f"admin_{suffix}",
+                "password": "StrongPassword123!",
+                "org_id": org_id,
+                "invite_token": initial_invite,
+            },
+        )
+        assert admin_reg.status_code == 200, admin_reg.text
+        admin_auth = {"Authorization": f"Bearer {admin_reg.json()['access_token']}"}
+
+        inv_resp = client.post(
+            f"/api/organizations/{org_id}/invites",
+            json={"role": "analyst", "expires_in_hours": 24},
+            headers=admin_auth,
+        )
+        assert inv_resp.status_code == 200, inv_resp.text
+        analyst_invite = inv_resp.json()["invite_token"]
+
+        # 2. Privilege escalation block (client-supplied role='superadmin' must be ignored; invite role='analyst' enforced)
         reg_resp = client.post(
             "/api/auth/register",
             json={
@@ -54,9 +86,10 @@ def test_security_and_scoring_upgrades():
                 "password": "StrongPassword123!",
                 "org_id": org_id,
                 "role": "superadmin",
+                "invite_token": analyst_invite,
             },
         )
-        assert reg_resp.status_code == 200
+        assert reg_resp.status_code == 200, reg_resp.text
         reg_data = reg_resp.json()
         assert reg_data["role"] == "analyst", f"Privilege escalation! Got role: {reg_data['role']}"
         headers = {"Authorization": f"Bearer {reg_data['access_token']}"}
@@ -107,6 +140,7 @@ def test_security_and_scoring_upgrades():
             db.close()
 
         # 5. Scoring denominator fixes (applicable sources only + rate-limit resilience)
+        # Note: flagged sources without an explicit 'score' default to 80.0 in engine.evaluate_sources()
         domain_score, domain_verdict, evaluated, _ = evaluate_sources({
             "virustotal": {"is_flagged": False, "applicable": False},
             "abuseipdb": {"is_flagged": False, "applicable": False},
@@ -114,13 +148,13 @@ def test_security_and_scoring_upgrades():
             "misp": {"is_flagged": False, "applicable": False},
             "hibp": {"is_flagged": False, "applicable": False},
         })
-        assert domain_score == 100.0
+        assert domain_score == 80.0
         assert domain_verdict == "malicious"
         assert evaluated == ["urlhaus"]
 
         ratelimit_score, ratelimit_verdict, _, warnings = evaluate_sources({
             "virustotal": {"is_flagged": False, "applicable": True, "error": "QuotaExceeded"},
-            "abuseipdb": {"is_flagged": True, "applicable": True},
+            "abuseipdb": {"is_flagged": True, "applicable": True, "score": 100.0},
             "urlhaus": {"is_flagged": False, "applicable": False},
             "misp": {"is_flagged": False, "applicable": False},
             "hibp": {"is_flagged": False, "applicable": False},

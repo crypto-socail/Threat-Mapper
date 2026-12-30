@@ -1,8 +1,15 @@
+import os
 import sys
 import uuid
 import httpx
+import pytest
 
-BASE_URL = "http://127.0.0.1:8000"
+BASE_URL = os.getenv("LIVE_API_BASE_URL", "http://127.0.0.1:8000")
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("RUN_LIVE_TESTS") != "1",
+    reason="Live HTTP test skipped by default; set RUN_LIVE_TESTS=1 to run against a running server.",
+)
 
 
 def run_live_smoke_test():
@@ -22,9 +29,15 @@ def run_live_smoke_test():
 
             # 2. Create Unique Organization
             org_name = f"LiveTest Sentinel Org {run_id}"
-            r = client.post("/api/organizations", json={"name": org_name})
+            admin_key = os.getenv("ORG_CREATION_SECRET", "")
+            r = client.post(
+                "/api/organizations",
+                json={"name": org_name},
+                headers={"X-Admin-Key": admin_key} if admin_key else {},
+            )
             assert r.status_code == 200, f"Org creation failed: {r.text}"
             org_id = r.json()["org_id"]
+            initial_invite = r.json().get("initial_admin_invite_token")
             print(f"[+] POST /api/organizations: Created '{org_name}' (ID: {org_id})")
 
             # 3. Register & Login User
@@ -37,7 +50,7 @@ def run_live_smoke_test():
                     "password": password,
                     "org_id": org_id,
                     "email": f"{username}@sentinel.org",
-                    "role": "analyst",
+                    "invite_token": initial_invite,
                 },
             )
             assert r.status_code == 200, f"Register failed: {r.text}"
@@ -132,6 +145,10 @@ def run_live_smoke_test():
             "    uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload"
         )
         sys.exit(1)
+
+
+def test_live_http_smoke():
+    run_live_smoke_test()
 
 
 if __name__ == "__main__":

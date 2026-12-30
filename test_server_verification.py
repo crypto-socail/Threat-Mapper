@@ -2,6 +2,11 @@ import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ.setdefault("JWT_SECRET_KEY", "t9K4mR8wQ2vX6zB1nL5cF3jH7pY0dG8sA2eU9iO4kM")
+os.environ.setdefault("SIEM_ENCRYPTION_KEY", "z7Q4wN8bV2xC5mK1pD6fS9gT3hJ0rL4yU8vE2aM6qP")
+os.environ.setdefault("ORG_CREATION_SECRET", "OrgAdminSecret_9xP4mQ7vR2kL8nW5")
+
 # Ensure backend directory is in path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "backend"))
 
@@ -74,18 +79,29 @@ def test_threatmapper_verification_suite():
             assert res.status_code == 200, f"Expected 200, got {res.status_code}: {res.text}"
             print(f" -> OK: {res.json()}")
 
-            # 2. Create Organizations
+            # 2. Create Organizations (with X-Admin-Key)
             print("\n[2] Creating Test Organizations...")
-            res = client.post("/api/organizations", json={"name": "CyberCorp Security"})
+            admin_key_headers = {"X-Admin-Key": os.environ["ORG_CREATION_SECRET"]}
+            res = client.post(
+                "/api/organizations",
+                json={"name": "CyberCorp Security"},
+                headers=admin_key_headers,
+            )
             assert res.status_code == 200, f"Failed to create org 1: {res.text}"
             org1_id = res.json()["org_id"]
+            org1_invite = res.json()["initial_admin_invite_token"]
 
-            res = client.post("/api/organizations", json={"name": "RivalCorp IT"})
+            res = client.post(
+                "/api/organizations",
+                json={"name": "RivalCorp IT"},
+                headers=admin_key_headers,
+            )
             assert res.status_code == 200, f"Failed to create org 2: {res.text}"
             org2_id = res.json()["org_id"]
+            org2_invite = res.json()["initial_admin_invite_token"]
             print(f" -> Created Org 1 (ID: {org1_id}) and Org 2 (ID: {org2_id})")
 
-            # 3. User Registration & Login (Org 1)
+            # 3. User Registration (via invite) & Login (Org 1)
             print("\n[3] Testing Registration & Login...")
             res = client.post(
                 "/api/auth/register",
@@ -94,7 +110,7 @@ def test_threatmapper_verification_suite():
                     "password": "SuperSecretPassword123!",
                     "org_id": org1_id,
                     "email": "alice@cybercorp.com",
-                    "role": "analyst",
+                    "invite_token": org1_invite,
                 },
             )
             assert res.status_code == 200, f"Registration failed: {res.text}"
@@ -175,10 +191,10 @@ def test_threatmapper_verification_suite():
                     "password": "Password456!",
                     "org_id": org2_id,
                     "email": "bob@rivalcorp.com",
-                    "role": "analyst",
+                    "invite_token": org2_invite,
                 },
             )
-            assert res.status_code == 200
+            assert res.status_code == 200, f"Org 2 registration failed: {res.text}"
             headers_org2 = {"Authorization": f"Bearer {res.json()['access_token']}"}
 
             assert (
