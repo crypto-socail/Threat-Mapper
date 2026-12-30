@@ -78,31 +78,33 @@ Threat-Mapper/
 
 3. Configure environment variables in `backend/.env`:
    ```env
-   # Database (PostgreSQL or local SQLite fallback)
-   DATABASE_URL=sqlite:///./threat_mapper.db
-   # Example PostgreSQL:
-   # DATABASE_URL=postgresql+psycopg2://postgres:your_password@localhost:5432/threatmapper
+   # --- Database Configuration ---
+   POSTGRES_USER=postgres
+   POSTGRES_PASSWORD=your_local_password
+   POSTGRES_DB=threatmapper
+   POSTGRES_HOST=localhost
+   POSTGRES_PORT=5432
 
-   # Security & CORS
-   JWT_SECRET_KEY=replace_with_a_strong_random_32_byte_secret
-   JWT_ALGORITHM=HS256
-   ACCESS_TOKEN_EXPIRE_MINUTES=1440
-   SIEM_ENCRYPTION_KEY=replace_with_a_separate_random_secret
-   CORS_ORIGINS=http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173
-   # Optional: require X-Admin-Key header on POST /api/organizations
-   # ORG_CREATION_SECRET=your_admin_secret
+   # --- Security ---
+   # Secret key for JWT Bearer Authentication
+   JWT_SECRET_KEY=generate_a_random_secure_string_here
+   
+   # --- External OSINT APIs ---
+   VIRUSTOTAL_API_KEY=your_virustotal_api_key
+   ABUSEIPDB_API_KEY=your_abuseipdb_api_key
+   URLHAUS_API_KEY=your_urlhaus_api_key
+   MISP_URL=https://your-misp-instance.com
+   MISP_AUTH_KEY=your_misp_auth_key
+   HIBP_API_KEY=your_haveibeenpwned_key
+  
+   DATABASE_URL=postgresql+psycopg2://postgres:your_local_password@localhost:5432/threatmapper
+  
+   # --- SIEM Outbound (Splunk Push Mode) ---
+   SPLUNK_HEC_URL=https://your-splunk-instance:8088/services/collector
+   SPLUNK_HEC_TOKEN=your_splunk_hec_token
+   
+   CORS_ORIGINS=http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173
 
-   # Cache TTL (minutes)
-   IOC_CACHE_TTL_MINUTES=60
-
-   # OSINT Threat Intelligence API Keys (leave blank to skip unconfigured feeds)
-   VIRUSTOTAL_API_KEY=
-   ABUSEIPDB_API_KEY=
-   URLHAUS_API_KEY=
-   MISP_URL=
-   MISP_AUTH_KEY=
-   MISP_VERIFY_SSL=true
-   HIBP_API_KEY=
    ```
 
 4. Start the FastAPI server from inside `backend/`:
