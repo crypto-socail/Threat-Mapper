@@ -20,11 +20,57 @@ from database import get_db
 
 load_dotenv()
 
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "threatmapper_super_secure_jwt_secret_key_2026_at_least_32_bytes")
 ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
+MIN_SECRET_LENGTH = 32
+_PLACEHOLDER_MARKERS = (
+    "generate_a_random",
+    "changeme",
+    "your_",
+    "replace_with",
+    "threatmapper_super_secure",
+    "placeholder",
+    "example",
+)
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/token", auto_error=False)
+
+
+def _validate_secret_value(env_name: str, value: Optional[str]) -> str:
+    """Validates that a required security secret is set, at least 32 chars, and not a placeholder."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise RuntimeError(
+            f"Security configuration error: {env_name} is missing or empty. "
+            f"Set a random secret of at least {MIN_SECRET_LENGTH} characters."
+        )
+    if len(cleaned) < MIN_SECRET_LENGTH:
+        raise RuntimeError(
+            f"Security configuration error: {env_name} is too short ({len(cleaned)} chars). "
+            f"Must be at least {MIN_SECRET_LENGTH} characters."
+        )
+    lowered = cleaned.lower()
+    for marker in _PLACEHOLDER_MARKERS:
+        if marker in lowered:
+            raise RuntimeError(
+                f"Security configuration error: {env_name} appears to use a placeholder/default value "
+                f"(matched '{marker}'). Set a unique random secret."
+            )
+    return cleaned
+
+
+def validate_security_config() -> None:
+    """Validates required JWT and SIEM encryption secrets at startup."""
+    _validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
+    _validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
+
+
+def _get_jwt_secret() -> str:
+    return _validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
+
+
+def _get_siem_encryption_key() -> str:
+    return _validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
 
 
 def hash_password(password: str) -> str:
@@ -51,13 +97,13 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
         expires_delta if expires_delta else timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(to_encode, _get_jwt_secret(), algorithm=ALGORITHM)
 
 
 def decode_access_token(token: str) -> Dict[str, Any]:
     """Decodes and validates a JWT access token."""
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return jwt.decode(token, _get_jwt_secret(), algorithms=[ALGORITHM])
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -116,7 +162,7 @@ def verify_tenant_access(current_user: models.User, org_id: int):
 
 
 def _get_fernet() -> Fernet:
-    raw_key = os.getenv("SIEM_ENCRYPTION_KEY") or SECRET_KEY
+    raw_key = _get_siem_encryption_key()
     digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 

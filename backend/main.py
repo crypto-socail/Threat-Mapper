@@ -16,6 +16,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy.orm import Session
 
+import auth
 import models
 from auth import (
     create_access_token,
@@ -43,13 +44,14 @@ from engine import (
 )
 from jobs import start_scheduler
 
-models.Base.metadata.create_all(bind=engine)
 CACHE_TTL_MINUTES = int(os.getenv("IOC_CACHE_TTL_MINUTES", "60"))
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MB
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    auth.validate_security_config()
+    models.Base.metadata.create_all(bind=engine)
     start_scheduler()
     yield
     print("Shutting down background jobs...")
