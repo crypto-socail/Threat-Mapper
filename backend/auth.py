@@ -36,18 +36,18 @@ _PLACEHOLDER_MARKERS = (
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/token", auto_error=False)
 
 
-def _validate_secret_value(env_name: str, value: Optional[str]) -> str:
-    """Validates that a required security secret is set, at least 32 chars, and not a placeholder."""
+def validate_secret_value(env_name: str, value: Optional[str], min_length: int = MIN_SECRET_LENGTH) -> str:
+    """Validates that a required security secret is set, meets min_length, and is not a placeholder."""
     cleaned = (value or "").strip()
     if not cleaned:
         raise RuntimeError(
             f"Security configuration error: {env_name} is missing or empty. "
-            f"Set a random secret of at least {MIN_SECRET_LENGTH} characters."
+            f"Set a random secret of at least {min_length} characters."
         )
-    if len(cleaned) < MIN_SECRET_LENGTH:
+    if len(cleaned) < min_length:
         raise RuntimeError(
             f"Security configuration error: {env_name} is too short ({len(cleaned)} chars). "
-            f"Must be at least {MIN_SECRET_LENGTH} characters."
+            f"Must be at least {min_length} characters."
         )
     lowered = cleaned.lower()
     for marker in _PLACEHOLDER_MARKERS:
@@ -61,16 +61,16 @@ def _validate_secret_value(env_name: str, value: Optional[str]) -> str:
 
 def validate_security_config() -> None:
     """Validates required JWT and SIEM encryption secrets at startup."""
-    _validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
-    _validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
+    validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
+    validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
 
 
 def _get_jwt_secret() -> str:
-    return _validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
+    return validate_secret_value("JWT_SECRET_KEY", os.getenv("JWT_SECRET_KEY"))
 
 
 def _get_siem_encryption_key() -> str:
-    return _validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
+    return validate_secret_value("SIEM_ENCRYPTION_KEY", os.getenv("SIEM_ENCRYPTION_KEY"))
 
 
 def hash_password(password: str) -> str:

@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import hmac
 import io
 import json
 import os
@@ -557,9 +558,24 @@ async def create_organization(
     db: Session = Depends(get_db),
     x_admin_key: Optional[str] = Header(default=None),
 ):
-    required_admin_key = os.getenv("ORG_CREATION_SECRET")
-    if required_admin_key and x_admin_key != required_admin_key:
-        raise HTTPException(status_code=403, detail="Valid X-Admin-Key header required to create organizations")
+    try:
+        required_admin_key = auth.validate_secret_value(
+            "ORG_CREATION_SECRET",
+            os.getenv("ORG_CREATION_SECRET"),
+            min_length=16,
+        )
+    except RuntimeError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Organization creation is disabled: ORG_CREATION_SECRET is not configured on the server.",
+        )
+
+    provided_key = (x_admin_key or "").strip()
+    if not provided_key or not hmac.compare_digest(provided_key, required_admin_key):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing X-Admin-Key.",
+        )
 
     new_org = models.Organization(name=org.name)
     db.add(new_org)
