@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -20,6 +21,118 @@ HIBP_API_KEY = os.getenv("HIBP_API_KEY", "").strip()
 
 DEFAULT_TIMEOUT = httpx.Timeout(12.0, connect=5.0)
 HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
+
+_PROVIDER_RPM_CONFIG: dict[str, tuple[str, float]] = {
+    "virustotal": ("VT_RPM", 4.0),
+    "abuseipdb": ("ABUSEIPDB_RPM", 60.0),
+    "urlhaus": ("URLHAUS_RPM", 60.0),
+    "misp": ("MISP_RPM", 120.0),
+    "hibp": ("HIBP_RPM", 30.0),
+}
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_NON_RETRYABLE_CLIENT_CODES = frozenset({400, 401, 403, 404})
+
+
+class ProviderRateLimiter:
+    """Async per-provider rate limiter enforcing minimum spacing between requests."""
+
+    def __init__(self, provider: str, env_var: str, default_rpm: float) -> None:
+        self.provider = provider
+        self.env_var = env_var
+        self.default_rpm = default_rpm
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._last_call: dict[int, float] = {}
+
+    def _get_min_interval(self) -> float:
+        raw = os.getenv(self.env_var, str(self.default_rpm)).strip()
+        try:
+            rpm = float(raw)
+        except ValueError:
+            rpm = self.default_rpm
+        if rpm <= 0:
+            return 0.0
+        return 60.0 / rpm
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        lock = self._locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[loop_id] = lock
+
+        async with lock:
+            min_interval = self._get_min_interval()
+            if min_interval > 0:
+                now = loop.time()
+                last = self._last_call.get(loop_id, 0.0)
+                wait_for = min_interval - (now - last)
+                if last > 0.0 and wait_for > 0:
+                    await asyncio.sleep(wait_for)
+            self._last_call[loop_id] = loop.time()
+
+
+_RATE_LIMITERS: dict[str, ProviderRateLimiter] = {
+    name: ProviderRateLimiter(name, env_var, default_rpm)
+    for name, (env_var, default_rpm) in _PROVIDER_RPM_CONFIG.items()
+}
+
+
+def _parse_retry_after(header_val: str | None) -> float | None:
+    if not header_val:
+        return None
+    try:
+        return max(0.0, float(header_val.strip()))
+    except ValueError:
+        return None
+
+
+async def _request_with_retry(
+    provider: str,
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    max_retries: int = 2,
+    base_backoff: float | None = None,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Executes an HTTP request through the provider rate limiter with bounded retry backoff."""
+    limiter = _RATE_LIMITERS.get(provider)
+    backoff_base = (
+        float(os.getenv("OSINT_RETRY_BASE_SECONDS", "0.5"))
+        if base_backoff is None
+        else base_backoff
+    )
+    req_fn = client.get if method.upper() == "GET" else client.post
+
+    for attempt in range(max_retries + 1):
+        if limiter is not None:
+            await limiter.acquire()
+
+        try:
+            resp = await req_fn(url, **kwargs)
+        except (httpx.TimeoutException, httpx.ConnectError):
+            if attempt >= max_retries:
+                raise
+            delay = min(10.0, backoff_base * (2**attempt))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+
+        if resp.status_code in _NON_RETRYABLE_CLIENT_CODES:
+            return resp
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+            retry_after = _parse_retry_after(getattr(resp, "headers", {}).get("Retry-After")) if resp.status_code == 429 else None
+            delay = min(10.0, retry_after if retry_after is not None else backoff_base * (2**attempt))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+
+        return resp
+
+    raise RuntimeError(f"Unreachable retry loop exit for {provider}")
 
 
 def detect_ioc_type(value: str) -> str:
@@ -121,7 +234,7 @@ async def query_virustotal(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     headers = {"x-apikey": api_key, "Accept": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.get(url, headers=headers)
+            resp = await _request_with_retry("virustotal", client, "GET", url, headers=headers)
         if resp.status_code == 404:
             return {
                 "source": "virustotal",
@@ -223,7 +336,14 @@ async def query_abuseipdb(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     params = {"ipAddress": ioc_value.strip(), "maxAgeInDays": "90", "verbose": ""}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.get("https://api.abuseipdb.com/api/v2/check", headers=headers, params=params)
+            resp = await _request_with_retry(
+                "abuseipdb",
+                client,
+                "GET",
+                "https://api.abuseipdb.com/api/v2/check",
+                headers=headers,
+                params=params,
+            )
         if resp.status_code == 429:
             return _errored("abuseipdb", "Rate limit exceeded (HTTP 429)")
         resp.raise_for_status()
@@ -287,7 +407,14 @@ async def query_urlhaus(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     headers = {"Auth-Key": auth_key}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.post(endpoint, headers=headers, data=form_data)
+            resp = await _request_with_retry(
+                "urlhaus",
+                client,
+                "POST",
+                endpoint,
+                headers=headers,
+                data=form_data,
+            )
         if resp.status_code == 429:
             return _errored("urlhaus", "Rate limit exceeded (HTTP 429)")
         resp.raise_for_status()
@@ -374,7 +501,16 @@ async def query_misp(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     payload = {"returnFormat": "json", "value": val, "type": misp_type}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, verify=verify_ssl) as client:
-            resp = await client.post(f"{misp_url}/attributes/restSearch", headers=headers, json=payload)
+            resp = await _request_with_retry(
+                "misp",
+                client,
+                "POST",
+                f"{misp_url}/attributes/restSearch",
+                headers=headers,
+                json=payload,
+            )
+        if resp.status_code == 429:
+            return _errored("misp", "Rate limit exceeded (HTTP 429)")
         resp.raise_for_status()
         attributes = ((resp.json() or {}).get("response") or {}).get("Attribute") or []
         is_flagged = len(attributes) > 0
@@ -420,7 +556,10 @@ async def query_hibp(ioc_value: str, ioc_type: str) -> dict[str, Any]:
     params = {"truncateResponse": "false"}
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.get(
+            resp = await _request_with_retry(
+                "hibp",
+                client,
+                "GET",
                 f"https://haveibeenpwned.com/api/v3/breachedaccount/{ioc_value.strip()}",
                 headers=headers,
                 params=params,

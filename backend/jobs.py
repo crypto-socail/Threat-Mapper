@@ -204,6 +204,12 @@ def run_retention_cleanup():
 
 
 def start_scheduler():
-    scheduler.add_job(scan_watchlist, "interval", minutes=3)
-    scheduler.add_job(run_retention_cleanup, "cron", hour=0, minute=0)
-    scheduler.start()
+    if not scheduler.running:
+        scheduler.add_job(scan_watchlist, "interval", minutes=3, id="scan_watchlist", replace_existing=True)
+        scheduler.add_job(run_retention_cleanup, "cron", hour=0, minute=0, id="retention_cleanup", replace_existing=True)
+        scheduler.start()
+
+
+def stop_scheduler():
+    if scheduler.running:
+        scheduler.shutdown(wait=False)

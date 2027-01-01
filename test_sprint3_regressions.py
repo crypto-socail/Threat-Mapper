@@ -178,3 +178,149 @@ def test_b5_feed_api_keys_pull_isolation_and_revocation(isolated_db):
     rev_resp = client.delete(f"/api/organizations/{org1_id}/feed-keys/{key_id}", headers=hdr1)
     assert rev_resp.status_code == 200 and rev_resp.json()["revoked"] is True
     assert client.get("/api/feed", headers={"X-API-Key": raw_api_key}).status_code == 401
+
+
+# --- B2: 429 Retry, Exhaustion, and Non-Retryable Client Errors ---
+def test_b2_rate_limit_retry_exhaustion_and_no_retry_on_401_403(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    import connectors
+
+    monkeypatch.setenv("VIRUSTOTAL_API_KEY", "test-vt-key")
+    monkeypatch.setenv("VT_RPM", "0")
+    monkeypatch.setenv("OSINT_RETRY_BASE_SECONDS", "0")
+
+    def _resp(status_code, payload=None, headers=None):
+        import httpx
+        return httpx.Response(
+            status_code=status_code,
+            json=payload or {},
+            headers=headers or {},
+            request=httpx.Request("GET", "https://www.virustotal.com/api/v3/ip_addresses/1.2.3.4"),
+        )
+
+    # 1. 429 (Retry-After: 0) followed by 200 -> retries and succeeds
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.get.side_effect = [
+        _resp(429, headers={"Retry-After": "0"}),
+        _resp(200, payload={"data": {"attributes": {"last_analysis_stats": {"malicious": 3, "harmless": 50}}}}),
+    ]
+    with patch("connectors.httpx.AsyncClient", return_value=mock_client):
+        res_ok = asyncio.run(connectors.query_virustotal("1.2.3.4", "ip"))
+    assert mock_client.get.await_count == 2
+    assert res_ok["is_flagged"] is True and res_ok["error"] is None
+
+    # 2. Repeated 429s -> exhausts 3 attempts and returns clean _errored dict
+    mock_client.get.reset_mock()
+    mock_client.get.side_effect = [
+        _resp(429, headers={"Retry-After": "0"}),
+        _resp(429, headers={"Retry-After": "0"}),
+        _resp(429, headers={"Retry-After": "0"}),
+    ]
+    with patch("connectors.httpx.AsyncClient", return_value=mock_client):
+        res_429 = asyncio.run(connectors.query_virustotal("1.2.3.4", "ip"))
+    assert mock_client.get.await_count == 3
+    assert res_429["status"] == "error" and "429" in res_429["error"]
+
+    # 3. 401 / 403 fails immediately with only 1 attempt
+    for code in (401, 403):
+        mock_client.get.reset_mock()
+        mock_client.get.side_effect = [_resp(code)]
+        with patch("connectors.httpx.AsyncClient", return_value=mock_client):
+            res_auth = asyncio.run(connectors.query_virustotal("1.2.3.4", "ip"))
+        assert mock_client.get.await_count == 1
+        assert res_auth["status"] == "error" and res_auth["is_flagged"] is False
+
+
+# --- B2: Per-Provider Async Rate Limiter ---
+def test_b2_per_provider_limiter_concurrent_pacing(monkeypatch):
+    import asyncio
+    import time
+    import connectors
+
+    # 1200 RPM -> 0.05s minimum spacing between requests
+    monkeypatch.setenv("TEST_PROVIDER_RPM", "1200")
+    limiter = connectors.ProviderRateLimiter("test_provider", "TEST_PROVIDER_RPM", 1200.0)
+
+    async def _run_three():
+        timestamps = []
+
+        async def _hit():
+            await limiter.acquire()
+            timestamps.append(time.monotonic())
+
+        await asyncio.gather(_hit(), _hit(), _hit())
+        return sorted(timestamps)
+
+    ts = asyncio.run(_run_three())
+    assert len(ts) == 3
+    assert (ts[-1] - ts[0]) >= 0.08, f"Expected serialized spacing >= 0.08s, got {ts[-1] - ts[0]}"
+
+
+# --- B3: Embedded Scheduler Toggle in FastAPI Lifespan ---
+def test_b3_embedded_scheduler_toggle(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setenv("ENABLE_EMBEDDED_SCHEDULER", "false")
+    with patch.object(main_mod, "start_scheduler") as mock_start, \
+         patch.object(main_mod, "stop_scheduler") as mock_stop:
+        with TestClient(main_mod.app):
+            pass
+    assert mock_start.call_count == 0
+    assert mock_stop.call_count == 0
+
+    monkeypatch.setenv("ENABLE_EMBEDDED_SCHEDULER", "true")
+    with patch.object(main_mod, "start_scheduler") as mock_start, \
+         patch.object(main_mod, "stop_scheduler") as mock_stop:
+        with TestClient(main_mod.app):
+            pass
+    assert mock_start.call_count == 1
+    assert mock_stop.call_count == 1
+
+
+# --- B3: Standalone Worker --once ---
+def test_b3_standalone_worker_run_once(isolated_db):
+    import asyncio
+    from unittest.mock import patch
+    import jobs
+    import worker
+
+    with patch.object(worker, "engine", isolated_db.kw["bind"]), \
+         patch.object(jobs, "SessionLocal", isolated_db):
+        asyncio.run(worker.run_once())
+
+
+# --- B3: Splunk HEC Retries ---
+def test_b3_splunk_hec_retries_and_permanent_403(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    import siem
+
+    monkeypatch.setenv("SPLUNK_RETRY_BASE_SECONDS", "0")
+    url = "https://splunk.example.com:8088/services/collector"
+
+    def _resp(status_code):
+        r = MagicMock()
+        r.status_code = status_code
+        return r
+
+    # 1. Transient 503 -> retries and succeeds on attempt 2
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.post.side_effect = [_resp(503), _resp(200)]
+
+    with patch("siem.httpx.AsyncClient", return_value=mock_client):
+        ok = asyncio.run(siem.push_to_splunk(url, "tok", {"ioc_value": "1.2.3.4"}, base_backoff=0.0))
+    assert ok is True
+    assert mock_client.post.await_count == 2
+
+    # 2. Permanent 403 -> fails immediately with 1 attempt
+    mock_client.post.reset_mock()
+    mock_client.post.side_effect = [_resp(403)]
+    with patch("siem.httpx.AsyncClient", return_value=mock_client):
+        fail_403 = asyncio.run(siem.push_to_splunk(url, "bad-tok", {"ioc_value": "1.2.3.4"}, base_backoff=0.0))
+    assert fail_403 is False
+    assert mock_client.post.await_count == 1

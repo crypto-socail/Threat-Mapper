@@ -49,7 +49,7 @@ from engine import (
     inspect_file_bytes,
     validate_and_normalize_ioc,
 )
-from jobs import start_scheduler
+from jobs import start_scheduler, stop_scheduler
 
 CACHE_TTL_MINUTES = int(os.getenv("IOC_CACHE_TTL_MINUTES", "60"))
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MB
@@ -59,9 +59,13 @@ MAX_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MB
 async def lifespan(app: FastAPI):
     auth.validate_security_config()
     models.Base.metadata.create_all(bind=engine)
-    start_scheduler()
+    enable_scheduler = os.getenv("ENABLE_EMBEDDED_SCHEDULER", "true").strip().lower() in ("1", "true", "yes")
+    if enable_scheduler:
+        start_scheduler()
     yield
-    print("Shutting down background jobs...")
+    if enable_scheduler:
+        stop_scheduler()
+        print("Shutting down background jobs...")
 
 
 app = FastAPI(
