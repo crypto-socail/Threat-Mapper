@@ -25,6 +25,8 @@ from auth import (
     create_access_token,
     encrypt_secret,
     get_current_user,
+    get_feed_org_id,
+    hash_api_key,
     hash_invite_token,
     hash_password,
     validate_outbound_siem_url,
@@ -131,6 +133,10 @@ class SiemConfigCreate(BaseModel):
     endpoint_url: Optional[HttpUrl] = None
     auth_token: str
     sync_mode: str = "push"
+
+
+class FeedKeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
 
 
 def _escape_stix_value(val: str) -> str:
@@ -980,32 +986,124 @@ async def export_watchlist_csv(
     )
 
 
+# --- Revocable SIEM Feed API Keys (Wazuh Pull Mode) ---
+@app.post("/api/organizations/{org_id}/feed-keys")
+async def create_feed_api_key(
+    org_id: int,
+    req: FeedKeyCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    verify_org_admin(current_user, org_id)
+
+    org = db.query(models.Organization).filter(models.Organization.id == org_id).first()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    raw_key = f"tm_feed_{secrets.token_urlsafe(32)}"
+    key_prefix = raw_key[:12]
+    key_record = models.FeedApiKey(
+        org_id=org_id,
+        name=req.name.strip(),
+        key_prefix=key_prefix,
+        key_hash=hash_api_key(raw_key),
+        created_by=current_user.id,
+        is_active=True,
+    )
+    db.add(key_record)
+    db.commit()
+    db.refresh(key_record)
+
+    return {
+        "id": key_record.id,
+        "org_id": org_id,
+        "name": key_record.name,
+        "key_prefix": key_record.key_prefix,
+        "api_key": raw_key,
+        "created_at": key_record.created_at,
+    }
+
+
+@app.get("/api/organizations/{org_id}/feed-keys")
+async def list_feed_api_keys(
+    org_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    verify_org_admin(current_user, org_id)
+
+    keys = (
+        db.query(models.FeedApiKey)
+        .filter(models.FeedApiKey.org_id == org_id)
+        .order_by(models.FeedApiKey.created_at.desc())
+        .all()
+    )
+    return {
+        "org_id": org_id,
+        "feed_keys": [
+            {
+                "id": k.id,
+                "name": k.name,
+                "key_prefix": k.key_prefix,
+                "is_active": k.is_active,
+                "last_used_at": k.last_used_at,
+                "created_at": k.created_at,
+                "revoked_at": k.revoked_at,
+            }
+            for k in keys
+        ],
+    }
+
+
+@app.delete("/api/organizations/{org_id}/feed-keys/{key_id}")
+async def revoke_feed_api_key(
+    org_id: int,
+    key_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    verify_org_admin(current_user, org_id)
+
+    key_record = (
+        db.query(models.FeedApiKey)
+        .filter(models.FeedApiKey.id == key_id, models.FeedApiKey.org_id == org_id)
+        .first()
+    )
+    if not key_record:
+        raise HTTPException(status_code=404, detail="Feed API key not found")
+
+    key_record.is_active = False
+    key_record.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "success", "id": key_record.id, "revoked": True}
+
+
 # --- SIEM Live Feed (Pull Mode) ---
 @app.get("/api/feed")
 async def get_live_feed(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    org_id: int = Depends(get_feed_org_id),
 ):
     watched = (
         db.query(models.WatchlistRecord.ioc_value)
-        .filter(models.WatchlistRecord.org_id == current_user.org_id)
+        .filter(models.WatchlistRecord.org_id == org_id)
         .all()
     )
     watched_values = [w[0] for w in watched]
     if not watched_values:
-        return {"org_id": current_user.org_id, "feed": []}
+        return {"org_id": org_id, "feed": []}
 
     active_threats = (
         db.query(models.IOCRecord)
         .filter(
-            models.IOCRecord.org_id == current_user.org_id,
+            models.IOCRecord.org_id == org_id,
             models.IOCRecord.ioc_value.in_(watched_values),
             models.IOCRecord.verdict.in_(["malicious", "suspicious"]),
         )
         .all()
     )
     return {
-        "org_id": current_user.org_id,
+        "org_id": org_id,
         "feed": [
             {
                 "ioc_value": t.ioc_value,

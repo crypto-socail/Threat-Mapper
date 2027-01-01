@@ -11,7 +11,7 @@ import bcrypt
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -175,6 +175,45 @@ def hash_invite_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def hash_api_key(raw_key: str) -> str:
+    """Returns the SHA-256 hex digest of a raw feed API key."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def get_feed_org_id(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> int:
+    """Authenticates /api/feed via revocable X-API-Key or fallback Bearer JWT."""
+    if x_api_key is not None:
+        cleaned_key = x_api_key.strip()
+        if not cleaned_key:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked feed API key",
+            )
+        key_record = (
+            db.query(models.FeedApiKey)
+            .filter(
+                models.FeedApiKey.key_hash == hash_api_key(cleaned_key),
+                models.FeedApiKey.is_active == True,  # noqa: E712
+            )
+            .first()
+        )
+        if not key_record:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked feed API key",
+            )
+        key_record.last_used_at = datetime.now(timezone.utc)
+        db.commit()
+        return key_record.org_id
+
+    user = get_current_user(token=token, db=db)
+    return user.org_id
+
+
 def _get_fernet() -> Fernet:
     raw_key = _get_siem_encryption_key()
     digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
@@ -194,45 +233,88 @@ def decrypt_secret(ciphertext: str) -> str:
         return ciphertext
 
 
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_metadata_or_link_local(ip_obj: ipaddress._BaseAddress) -> bool:
+    if ip_obj.is_link_local:
+        return True
+    return any(ip_obj in net for net in _METADATA_NETWORKS if ip_obj.version == net.version)
+
+
+def _load_siem_allowlist() -> tuple[set[str], list[ipaddress._BaseNetwork]]:
+    approved_hosts = {
+        h.strip().lower()
+        for h in os.getenv("APPROVED_SIEM_HOSTS", "").split(",")
+        if h.strip()
+    }
+    approved_cidrs: list[ipaddress._BaseNetwork] = []
+    for raw in os.getenv("APPROVED_SIEM_CIDRS", "").split(","):
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        try:
+            approved_cidrs.append(ipaddress.ip_network(cleaned, strict=False))
+        except ValueError as exc:
+            print(f"[WARNING] Ignoring invalid APPROVED_SIEM_CIDRS entry '{cleaned}': {exc}", flush=True)
+    return approved_hosts, approved_cidrs
+
+
+def _is_siem_ip_allowed(
+    ip_obj: ipaddress._BaseAddress,
+    hostname: str,
+    approved_hosts: set[str],
+    approved_cidrs: list[ipaddress._BaseNetwork],
+) -> bool:
+    # Cloud metadata and link-local addresses are ALWAYS blocked unconditionally
+    if _is_metadata_or_link_local(ip_obj):
+        return False
+
+    if not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved or ip_obj.is_multicast):
+        return True
+
+    if str(ip_obj).lower() in approved_hosts or hostname in approved_hosts:
+        return True
+
+    return any(ip_obj in net for net in approved_cidrs if ip_obj.version == net.version)
+
+
 def validate_outbound_siem_url(url: str) -> str:
-    """Blocks SSRF targets (loopback, private RFC1918, link-local, and cloud metadata IPs)."""
+    """Blocks SSRF targets while allowing explicitly approved internal SIEM hosts/CIDRs."""
     parsed = urlparse(str(url))
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("SIEM endpoint URL must be a valid HTTP/HTTPS URL")
 
     hostname = parsed.hostname.lower()
-    if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal") or hostname.endswith(
-        (".local", ".internal")
-    ):
+    if hostname == "metadata.google.internal":
+        raise ValueError("Cloud metadata hostnames are not permitted for SIEM endpoints")
+
+    approved_hosts, approved_cidrs = _load_siem_allowlist()
+
+    if (
+        hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+        or hostname.endswith((".local", ".internal"))
+    ) and hostname not in approved_hosts:
         raise ValueError("Local or internal hostnames are not permitted for SIEM endpoints")
 
     try:
         literal_ip = ipaddress.ip_address(hostname)
-        if (
-            literal_ip.is_private
-            or literal_ip.is_loopback
-            or literal_ip.is_link_local
-            or literal_ip.is_reserved
-            or literal_ip.is_multicast
-        ):
+        if not _is_siem_ip_allowed(literal_ip, hostname, approved_hosts, approved_cidrs):
             raise ValueError(f"Blocked non-public IP address ({literal_ip}) for SIEM endpoint")
         return str(url)
     except ValueError as e:
         if "Blocked non-public" in str(e):
             raise
 
-    # Resolve public DNS when online to block DNS rebinding to internal IPs
+    # Resolve DNS to block DNS rebinding to internal/metadata IPs unless explicitly allowlisted
     try:
         addr_info = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
         for info in addr_info:
             resolved_ip = ipaddress.ip_address(info[4][0])
-            if (
-                resolved_ip.is_private
-                or resolved_ip.is_loopback
-                or resolved_ip.is_link_local
-                or resolved_ip.is_reserved
-                or resolved_ip.is_multicast
-            ):
+            if not _is_siem_ip_allowed(resolved_ip, hostname, approved_hosts, approved_cidrs):
                 raise ValueError(f"Blocked non-public resolved IP ({resolved_ip}) for SIEM endpoint")
     except socket.gaierror:
         if os.getenv("STRICT_SIEM_DNS", "false").lower() == "true":

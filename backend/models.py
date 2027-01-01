@@ -19,6 +19,7 @@ class Organization(Base):
     users = relationship("User", back_populates="organization", cascade="all, delete-orphan")
     invites = relationship("OrganizationInvite", back_populates="organization", cascade="all, delete-orphan")
     ioc_records = relationship("IOCRecord", back_populates="organization", cascade="all, delete-orphan")
+    feed_api_keys = relationship("FeedApiKey", back_populates="organization", cascade="all, delete-orphan")
 
 
 class User(Base):
@@ -68,6 +69,23 @@ class SiemConfigRecord(Base):
     __table_args__ = (
         UniqueConstraint("org_id", "siem_type", name="uq_org_siem_type"),
     )
+
+
+class FeedApiKey(Base):
+    __tablename__ = "feed_api_keys"
+
+    id = Column(Integer, primary_key=True, index=True)
+    org_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(100), nullable=False)
+    key_prefix = Column(String(16), nullable=False)
+    key_hash = Column(String(64), unique=True, index=True, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    organization = relationship("Organization", back_populates="feed_api_keys")
 
 
 class IOCRecord(Base):
