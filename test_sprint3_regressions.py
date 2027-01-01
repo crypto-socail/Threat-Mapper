@@ -324,3 +324,58 @@ def test_b3_splunk_hec_retries_and_permanent_403(monkeypatch):
         fail_403 = asyncio.run(siem.push_to_splunk(url, "bad-tok", {"ioc_value": "1.2.3.4"}, base_backoff=0.0))
     assert fail_403 is False
     assert mock_client.post.await_count == 1
+
+
+# --- B7: Chunked File Upload Streaming, Empty Rejection & 32 MB Cap ---
+def test_b7_file_upload_chunked_streaming_limits(isolated_db, monkeypatch):
+    import hashlib
+    from unittest.mock import AsyncMock, patch
+
+    client = TestClient(main_mod.app)
+    _, _, hdr = _create_org_and_admin(client, "Upload Org", "upload_admin")
+
+    # 1. Valid upload computes SHA-256 via chunked streaming and returns enrichment
+    payload = b"MZ" + b"A" * 512
+    expected_sha256 = hashlib.sha256(payload).hexdigest()
+    clean_res = lambda s: {"source": s, "available": True, "applicable": True, "is_flagged": False, "score": 0.0, "error": None, "reason": "clean", "details": {}}
+    skip_res = {"available": True, "applicable": False, "is_flagged": False, "score": 0, "error": None, "reason": "skip", "details": {}}
+
+    with patch.object(
+        main_mod,
+        "_run_all_connectors",
+        AsyncMock(return_value={
+            "virustotal": clean_res("virustotal"),
+            "abuseipdb": skip_res,
+            "urlhaus": clean_res("urlhaus"),
+            "misp": skip_res,
+            "hibp": skip_res,
+        }),
+    ):
+        r_ok = client.post(
+            "/api/lookup/file",
+            headers=hdr,
+            files={"file": ("sample.exe", payload, "application/octet-stream")},
+        )
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["ioc"] == expected_sha256
+    assert body["file_inspection"]["sha256"] == expected_sha256
+    assert body["verdict"] == "benign"
+
+    # 2. Empty 0-byte upload -> 400
+    r_empty = client.post(
+        "/api/lookup/file",
+        headers=hdr,
+        files={"file": ("empty.bin", b"", "application/octet-stream")},
+    )
+    assert r_empty.status_code == 400
+
+    # 3. Oversized upload (> MAX_UPLOAD_BYTES) -> 413 early
+    monkeypatch.setattr(main_mod, "MAX_UPLOAD_BYTES", 1024)
+    r_big = client.post(
+        "/api/lookup/file",
+        headers=hdr,
+        files={"file": ("too_big.bin", b"X" * 2048, "application/octet-stream")},
+    )
+    assert r_big.status_code == 413
+    assert "32 MB" in r_big.json()["detail"]

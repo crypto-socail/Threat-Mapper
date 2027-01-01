@@ -7,20 +7,31 @@ ThreatMapper v2 is a multi-tenant Threat Intelligence, Continuous IOC Monitoring
 ## Features
 
 - **5 Parallel OSINT Threat Intelligence Connectors**: Concurrent asynchronous enrichment across **VirusTotal v3**, **AbuseIPDB v2**, **URLhaus (abuse.ch)**, **MISP**, and **Have I Been Pwned (HIBP) v3** for IPv4/IPv6, domains, URLs, MD5/SHA-1/SHA-256 hashes, and emails.
-- **Weighted Confidence Scoring & Plain-English Summaries**: Dynamically normalizes risk scores (`0–100`) across applicable, error-free feeds (preventing rate limits or unconfigured keys from deflating scores), assigns `benign`, `suspicious`, or `malicious` verdicts, aggregates rich context (geolocation, ASN/ISP, Tor status, TLS certificate metadata, breach records), and produces an analyst-ready summary.
-- **60-Minute Smart IOC Caching**: Serves recent lookup results from the database cache (`IOC_CACHE_TTL_MINUTES`, default 60 min) with an optional `force_refresh` flag to conserve external API quotas.
-- **Static File Malware Inspection & Optional VT Sandbox Upload**: Streams uploaded files up to **32 MB** in memory to calculate MD5/SHA-1/SHA-256 hashes, detect true file types via magic bytes (PE, ELF, PDF, ZIP/Office/APK, PNG, JPEG), measure Shannon entropy (`>= 7.2` flags likely packed/encrypted binaries), query OSINT feeds, and optionally submit unknown samples to VirusTotal.
-- **Continuous Watchlist Monitoring & Escalation-Only Alerting**: Automated APScheduler background job re-scans all watchlisted IOCs every **3 minutes**, updates global threat records, and raises alerts only when severity escalates (preventing alert spam), with full analyst alert acknowledgment support.
-- **90-Day Automated Data Retention**: Daily midnight cleanup job purges stale IOC cache records and alerts older than 90 days while retaining organizations, user accounts, SIEM configurations, and active watchlists.
-- **SIEM Integrations (Push & Pull)**: Automatically pushes escalated detections to **Splunk HTTP Event Collector (HEC)** and exposes an authenticated live JSON threat feed (`GET /api/feed`) for **Wazuh** or other SIEMs in pull mode.
-- **Threat Intelligence Exports**: Generates escaped **STIX 2.1 JSON** indicator bundles and downloadable **CSV** watchlist reports enriched with latest verdicts and confidence scores.
-- **Multi-Tenant Security Hardening**:
-  - Strict organization isolation (`org_id`) with least-privilege `analyst` default on public registration and optional `X-Admin-Key` gating (`ORG_CREATION_SECRET`) for organization creation.
-  - **bcrypt** password hashing and **HS256 JWT** Bearer authentication.
-  - **Fernet (AES-128-CBC + HMAC-SHA256)** encryption at rest for stored SIEM collector tokens.
-  - **SSRF protection** blocking loopback, private RFC1918, link-local/cloud metadata IPs, DNS rebinding, and HTTP redirects on outbound SIEM URLs.
-  - Configurable **CORS** origin allowlisting.
-- **React 19 SOC Web Dashboard**: Dark-themed frontend built with TanStack Router, TanStack Query, Tailwind CSS v4, Radix UI, and Recharts (Dashboard analytics, Manual IOC Scanner, Watchlist, Alerts Inbox, SIEM Settings, and Login/Register).
+  - **URLhaus** routes 32-char MD5 (`md5_hash`) and 64-char SHA-256 (`sha256_hash`) payloads cleanly and skips unsupported SHA-1 hashes as `not_applicable`.
+  - **MISP** queries `/attributes/restSearch` with dynamic hash attribute typing (`md5`, `sha1`, `sha256`).
+- **Per-Provider Rate Limiting & 429 Backoff**: Configurable async rate limiters (`VT_RPM`, `ABUSEIPDB_RPM`, `URLHAUS_RPM`, `MISP_RPM`, `HIBP_RPM`) with bounded exponential backoff and `Retry-After` honoring on `429` / `5xx` / transient network errors (no retries on `400`/`401`/`403`/`404`).
+- **Resilient Weighted Risk Scoring & Unknown Verdict Handling**:
+  - Dynamically normalizes risk scores (`0–100`) across applicable, error-free feeds with a **strong-signal floor** (`max_flagged_score * 0.85`) so clean feeds never mask a high-confidence detection.
+  - Returns `verdict: "unknown"` (`confidence_score: 0.0`) if all applicable feeds fail or time out—never falsely reporting `"benign"`, never caching `"unknown"` results, and never exporting `"unknown"` indicators to Wazuh.
+- **Tenant-Isolated IOC Cache & Plain-English Summaries**: Scopes `IOCRecord` cache rows by `(org_id, ioc_value)` (default `IOC_CACHE_TTL_MINUTES=60`, with `force_refresh` override) so private MISP events and uploaded file metadata never leak across organizations.
+- **Static File Malware Inspection & Optional VT Sandbox Upload**: Streams uploaded files in **64 KB chunks up to 32 MB** (rejecting empty files with `400` and oversized payloads early with `413`, releasing spool handles immediately) to compute MD5/SHA-1/SHA-256, detect magic-byte file types (PE, ELF, PDF, ZIP/Office/APK, PNG, JPEG), measure Shannon entropy (`>= 7.2` flags likely packed/encrypted binaries), and optionally submit unknown samples to VirusTotal. Raw file contents are discarded immediately and never saved to application storage or the database (FastAPI/Starlette multipart parsing may use OS temporary spooling for payloads above Starlette's spool threshold).
+- **Per-Company Watchlist Monitoring & Escalation-Only Alerting**:
+  - Tracks `last_verdict` and `last_score` independently per organization on `WatchlistRecord`, with per-record and per-connector exception isolation in `scan_watchlist()`.
+  - Raises `AlertRecord`s and pushes SIEM alerts **only when severity escalates** (preserving existing verdicts during transient `"unknown"` feed outages), with analyst alert acknowledgment (`PATCH /api/alerts/{id}/acknowledge`).
+- **Standalone Worker & Splunk HEC Delivery Retries**:
+  - Supports running background scans embedded in FastAPI (`ENABLE_EMBEDDED_SCHEDULER=true` for single-process local dev) or decoupled via `python backend/worker.py` (daemon or `--once` cron mode with `ENABLE_EMBEDDED_SCHEDULER=false` on web workers).
+  - Retries transient Splunk HEC failures (`429`, `5xx`, timeouts, connection errors) with exponential backoff while failing fast on `400`/`401`/`403`.
+- **90-Day Automated Data Retention**: Daily midnight cleanup job purges stale `ioc_records` and `alert_records` older than 90 days while retaining organizations, users, SIEM configs, and active watchlists.
+- **SIEM Integrations (Splunk Push & Wazuh Pull)**:
+  - **Splunk Push**: Pushes escalated detections to Splunk HEC, with opt-in `APPROVED_SIEM_HOSTS` / `APPROVED_SIEM_CIDRS` allowlists for approved internal Splunk servers while unconditionally blocking cloud metadata / link-local IPs (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`).
+  - **Wazuh Pull**: Exposes `GET /api/feed` authenticated via **revocable long-term Feed API Keys** (`X-API-Key`, stored as SHA-256 hashes via `/api/organizations/{org_id}/feed-keys`) or Bearer JWT.
+- **Threat Intelligence Exports**: Generates escaped **STIX 2.1 JSON** bundles (supporting IPv4 `ipv4-addr:value`, IPv6 `ipv6-addr:value`, and quoted `file:hashes.'SHA-256'` / `'SHA-1'` / `MD5`) and downloadable **CSV** watchlist reports.
+- **Multi-Tenant Security & Invite/Approval Onboarding**:
+  - **Fail-Fast Secrets**: Startup validates `JWT_SECRET_KEY` and distinct `SIEM_ENCRYPTION_KEY` (>= 32 chars, no placeholders).
+  - **Fail-Closed Org Creation**: `POST /api/organizations` requires a configured `ORG_CREATION_SECRET` (>= 16 chars) via constant-time `X-Admin-Key` check (`503` if unconfigured, `403` if invalid) and returns a 7-day single-use `initial_admin_invite_token`.
+  - **Invite-Only / Admin-Approval Registration**: Registering with an invite token activates the user immediately with the invite's role; self-registering without an invite creates an inactive `analyst` (`202 pending_approval`, no JWT) until an org admin approves via `PATCH /api/users/{user_id}/approve`.
+  - **Encryption & Auth**: **bcrypt** password hashing, **HS256 JWT** Bearer auth, **Fernet** encryption at rest for SIEM tokens, and configurable **CORS** origin allowlisting.
+- **React 19 SOC Web Dashboard**: Dark-themed frontend built with TanStack Router, TanStack Query, Tailwind CSS v4, Radix UI, and Recharts.
 
 ---
 
@@ -29,13 +40,14 @@ ThreatMapper v2 is a multi-tenant Threat Intelligence, Continuous IOC Monitoring
 ```text
 Threat-Mapper/
 ├── backend/
-│   ├── main.py           # FastAPI app, CORS, lifespan scheduler, and all 19 REST endpoints
-│   ├── engine.py         # IOC validation, weighted scoring, file inspection, context & summary builder
-│   ├── connectors.py     # Async OSINT connectors (VirusTotal, AbuseIPDB, URLhaus, MISP, HIBP)
+│   ├── main.py           # FastAPI app, CORS, lifespan hook, and all 25 REST endpoints
+│   ├── worker.py         # Standalone background worker (daemon & --once modes)
+│   ├── engine.py         # IOC validation, weighted scoring + floor, file inspection, context & summary
+│   ├── connectors.py     # Async OSINT connectors + ProviderRateLimiter + 429 retry backoff
 │   ├── jobs.py           # APScheduler 3-min watchlist scanner & daily 90-day retention cleanup
-│   ├── siem.py           # SSRF-validated Splunk HEC push client
-│   ├── auth.py           # bcrypt, JWT auth, multi-tenant guard, Fernet encryption, SSRF validator
-│   ├── models.py         # SQLAlchemy ORM models (organizations, users, siem_configs, ioc_records, watchlist_records, alert_records)
+│   ├── siem.py           # SSRF-validated Splunk HEC push client with exponential-backoff retries
+│   ├── auth.py           # Fail-fast secret validation, bcrypt, JWT, Feed API keys, Fernet, SSRF allowlist
+│   ├── models.py         # SQLAlchemy ORM models (organizations, users, organization_invites, feed_api_keys, siem_configs, ioc_records, watchlist_records, alert_records)
 │   └── database.py       # SQLAlchemy engine & session factory (PostgreSQL / SQLite)
 ├── frontend/
 │   ├── src/
@@ -43,9 +55,13 @@ Threat-Mapper/
 │   │   ├── components/   # AppShell sidebar/layout, IocTypeSelect, shadcn/ui primitives
 │   │   └── routes/       # File-based routes: /, /lookup, /watchlist, /alerts, /settings, /login
 │   └── package.json
+├── conftest.py           # Offline pytest defaults (sqlite:///:memory: + test secrets)
 ├── requirements.txt
+├── .env.example
 ├── test_server_verification.py
 ├── test_security_upgrades.py
+├── test_sprint1_sprint2_regressions.py
+├── test_sprint3_regressions.py
 └── test_live_http.py
 ```
 
@@ -55,9 +71,9 @@ Threat-Mapper/
 
 ### Prerequisites
 
-- **Python 3.10+**
+- **Python 3.12+**
 - **Node.js 20+** (or **Bun**) for the web frontend
-- **PostgreSQL** (optional — automatically falls back to local SQLite if `DATABASE_URL` is omitted or set to SQLite)
+- **PostgreSQL** (optional — falls back to local SQLite if `DATABASE_URL` is omitted or set to SQLite)
 
 ### 1. Backend Setup
 
@@ -76,35 +92,14 @@ Threat-Mapper/
    pip install -r requirements.txt
    ```
 
-3. Configure environment variables in `backend/.env`:
+3. Configure `backend/.env` (see `.env.example` for all variables). Required security keys must be unique, non-placeholder random strings:
    ```env
-   # --- Database Configuration ---
-   POSTGRES_USER=postgres
-   POSTGRES_PASSWORD=your_local_password
-   POSTGRES_DB=threatmapper
-   POSTGRES_HOST=localhost
-   POSTGRES_PORT=5432
-
-   # --- Security ---
-   # Secret key for JWT Bearer Authentication
-   JWT_SECRET_KEY=generate_a_random_secure_string_here
-   
-   # --- External OSINT APIs ---
-   VIRUSTOTAL_API_KEY=your_virustotal_api_key
-   ABUSEIPDB_API_KEY=your_abuseipdb_api_key
-   URLHAUS_API_KEY=your_urlhaus_api_key
-   MISP_URL=https://your-misp-instance.com
-   MISP_AUTH_KEY=your_misp_auth_key
-   HIBP_API_KEY=your_haveibeenpwned_key
-  
-   DATABASE_URL=postgresql+psycopg2://postgres:your_local_password@localhost:5432/threatmapper
-  
-   # --- SIEM Outbound (Splunk Push Mode) ---
-   SPLUNK_HEC_URL=https://your-splunk-instance:8088/services/collector
-   SPLUNK_HEC_TOKEN=your_splunk_hec_token
-   
-   CORS_ORIGINS=http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173
-
+   DATABASE_URL=sqlite:///./threat_mapper.db
+   JWT_SECRET_KEY=<random-32+-char-secret>
+   SIEM_ENCRYPTION_KEY=<distinct-random-32+-char-secret>
+   ORG_CREATION_SECRET=<random-16+-char-admin-secret>
+   CORS_ORIGINS=http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173
+   ENABLE_EMBEDDED_SCHEDULER=true
    ```
 
 4. Start the FastAPI server from inside `backend/`:
@@ -114,42 +109,43 @@ Threat-Mapper/
    ```
    - Health check: `http://127.0.0.1:8000/api/health`
    - Interactive Swagger UI: `http://127.0.0.1:8000/docs`
-   *(If port `8000` is occupied locally—e.g., by Splunk Web—use `--port 8001` and update `frontend/.env.local` accordingly.)*
 
-### 2. Frontend Setup
+### 2. Multi-Worker Production Deployment (Standalone Worker)
 
-1. Navigate to `frontend/` and install dependencies:
-   ```bash
-   cd frontend
-   npm install
-   ```
+When running multiple Uvicorn/Gunicorn web workers, disable the embedded scheduler on web processes and run `backend/worker.py` separately to prevent duplicate scans and duplicate alerts:
 
-2. Point the frontend to your backend in `frontend/.env.local`:
-   ```env
-   VITE_API_BASE_URL=http://127.0.0.1:8000
-   ```
+```bash
+# Web tier
+ENABLE_EMBEDDED_SCHEDULER=false uvicorn main:app --app-dir backend --host 0.0.0.0 --port 8000 --workers 4
 
-3. Start the Vite dev server (runs on port `8080`):
-   ```bash
-   npm run dev
-   ```
-   Open `http://localhost:8080` in your browser.
+# Background worker (continuous daemon)
+python backend/worker.py
+
+# Or one-shot execution (e.g., cron / Render Cron Job)
+python backend/worker.py --once
+```
+
+### 3. Frontend Setup
+
+```bash
+cd frontend
+npm install
+# Set VITE_API_BASE_URL=http://127.0.0.1:8000 in frontend/.env.local
+npm run dev
+```
+Open `http://localhost:8080` in your browser.
 
 ---
 
 ## Running Verification Tests
 
-- **Offline API & Multi-Tenant Verification Suite** (in-memory SQLite + mocked OSINT feeds):
+- **Offline Test Suite** (uses `sqlite:///:memory:` and deterministic test secrets via `conftest.py`—no running PostgreSQL server required):
   ```bash
-  python test_server_verification.py
-  ```
-- **Security Hardening & Regression Tests**:
-  ```bash
-  python test_security_upgrades.py
+  pytest -v
   ```
 - **Live HTTP End-to-End Smoke Test** (against a running backend server):
   ```bash
-  python test_live_http.py
+  RUN_LIVE_TESTS=1 pytest test_live_http.py -v
   ```
 
 ---
@@ -159,21 +155,27 @@ Threat-Mapper/
 | Method | Endpoint | Description | Auth Required |
 |---|---|---|---|
 | `GET` | `/api/health` | Service health status check | No |
-| `POST` | `/api/organizations` | Create tenant organization | Optional (`X-Admin-Key`) |
-| `POST` | `/api/auth/register` | Register tenant user (`analyst` role) and return JWT | No |
-| `POST` | `/api/auth/login` | Authenticate via JSON credentials and return JWT | No |
+| `POST` | `/api/organizations` | Create tenant organization & return `initial_admin_invite_token` | `X-Admin-Key` (`ORG_CREATION_SECRET`) |
+| `POST` | `/api/organizations/{org_id}/invites` | Create single-use invite token (`analyst` or `admin`) | Yes (Org Admin) |
+| `GET` | `/api/organizations/{org_id}/users/pending` | List pending inactive users awaiting approval | Yes (Org Admin) |
+| `PATCH` | `/api/users/{user_id}/approve` | Approve a pending user in caller's organization | Yes (Org Admin) |
+| `POST` | `/api/auth/register` | Register via `invite_token` (`200` + JWT) or request approval (`202`) | No |
+| `POST` | `/api/auth/login` | Authenticate active user via JSON credentials & return JWT | No |
 | `POST` | `/api/auth/token` | OAuth2 password form login for Swagger UI | No |
 | `GET` | `/api/auth/me` | Fetch active user profile, role, and organization | Yes (Bearer) |
-| `POST` | `/api/lookup` | Cache-aware multi-source OSINT lookup & risk scoring | Yes (Bearer) |
-| `POST` | `/api/lookup/file` | Upload file (<=32 MB) for static inspection, hash OSINT & optional VT upload | Yes (Bearer) |
+| `POST` | `/api/lookup` | Tenant-isolated, cache-aware multi-source OSINT lookup | Yes (Bearer) |
+| `POST` | `/api/lookup/file` | Chunked upload (<=32 MB) for static inspection, hash OSINT & optional VT upload | Yes (Bearer) |
 | `POST` | `/api/watchlist` | Validate and add IOC to tenant watchlist | Yes (Bearer + Tenant) |
-| `GET` | `/api/organizations/{org_id}/watchlist` | List monitored IOCs for organization | Yes (Bearer + Tenant) |
+| `GET` | `/api/organizations/{org_id}/watchlist` | List monitored IOCs (`last_verdict`, `last_score`, timestamps) | Yes (Bearer + Tenant) |
 | `DELETE` | `/api/watchlist/{watchlist_id}` | Remove IOC from tenant watchlist | Yes (Bearer + Tenant) |
 | `POST` | `/api/organizations/{org_id}/siem/config` | Create/update encrypted, SSRF-validated SIEM config | Yes (Bearer + Tenant) |
 | `GET` | `/api/organizations/{org_id}/siem/config` | Retrieve tenant SIEM configs (tokens omitted) | Yes (Bearer + Tenant) |
-| `GET` | `/api/export/stix21/{watchlist_id}` | Export watchlisted IOC as a STIX 2.1 JSON bundle | Yes (Bearer + Tenant) |
-| `GET` | `/api/export/csv` | Download tenant watchlist & verdicts as CSV | Yes (Bearer) |
-| `GET` | `/api/feed` | Live pull-mode threat feed of active suspicious/malicious IOCs (Wazuh) | Yes (Bearer) |
+| `POST` | `/api/organizations/{org_id}/feed-keys` | Create revocable Wazuh feed API key (`tm_feed_...`) | Yes (Org Admin) |
+| `GET` | `/api/organizations/{org_id}/feed-keys` | List organization feed API keys (metadata only) | Yes (Org Admin) |
+| `DELETE` | `/api/organizations/{org_id}/feed-keys/{key_id}` | Revoke a feed API key | Yes (Org Admin) |
+| `GET` | `/api/export/stix21/{watchlist_id}` | Export watchlisted IOC as a STIX 2.1 JSON bundle (IPv4/IPv6/hashes) | Yes (Bearer + Tenant) |
+| `GET` | `/api/export/csv` | Download tenant watchlist & cached verdicts as CSV | Yes (Bearer) |
+| `GET` | `/api/feed` | Live pull-mode threat feed (`malicious`/`suspicious` watched IOCs) | `X-API-Key` or Bearer |
 | `GET` | `/api/correlation` | Monitored IOC totals & type distribution for dashboard charts | Yes (Bearer) |
 | `GET` | `/api/alerts` | Fetch chronological escalation alerts for organization | Yes (Bearer) |
 | `PATCH` | `/api/alerts/{alert_id}/acknowledge` | Mark an organization alert as acknowledged | Yes (Bearer + Tenant) |

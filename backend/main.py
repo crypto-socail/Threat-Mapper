@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import hashlib
 import hmac
 import io
 import ipaddress
@@ -466,26 +467,37 @@ async def lookup_file(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """
+    Streams an uploaded file in 64 KB chunks up to 32 MB to compute SHA-256 and
+    run static byte inspection. Raw file contents are discarded immediately and never
+    saved to application storage or the database (FastAPI/Starlette multipart parsing
+    may use OS temporary spooling for payloads above Starlette's spool threshold).
+    """
     chunks: list[bytes] = []
+    sha256_hasher = hashlib.sha256()
     total_size = 0
-    while True:
-        chunk = await file.read(65536)
-        if not chunk:
-            break
-        total_size += len(chunk)
-        if total_size > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="File exceeds maximum allowed size of 32 MB",
-            )
-        chunks.append(chunk)
+    try:
+        while True:
+            chunk = await file.read(65536)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="File exceeds the 32 MB maximum upload limit.",
+                )
+            sha256_hasher.update(chunk)
+            chunks.append(chunk)
+    finally:
+        await file.close()
+
+    if total_size == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     content = b"".join(chunks)
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
     file_inspection = inspect_file_bytes(content, file.filename)
-    sha256_hash = file_inspection["sha256"]
+    sha256_hash = sha256_hasher.hexdigest()
 
     live_source_results = await _run_all_connectors(sha256_hash, "hash")
 
